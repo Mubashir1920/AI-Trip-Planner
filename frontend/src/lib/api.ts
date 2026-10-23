@@ -1,5 +1,5 @@
 // All calls to the FastAPI backend go through here.
-import type { Health, PlanStub, TripRequest, ValidationDetail } from "@/lib/types";
+import type { Health, TripPlan, TripRequest, ValidationDetail } from "@/lib/types";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8010";
 
@@ -24,7 +24,7 @@ export async function getHealth(): Promise<Health> {
   return res.json();
 }
 
-export async function createPlan(trip: TripRequest): Promise<PlanStub> {
+export async function createPlan(trip: TripRequest): Promise<TripPlan> {
   let res: Response;
   try {
     res = await fetch(`${API_URL}/api/plan`, {
@@ -45,6 +45,11 @@ export async function createPlan(trip: TripRequest): Promise<PlanStub> {
     }
     throw new ApiError("Some details need fixing before we can plan.", fieldErrors, false);
   }
-  if (!res.ok) throw new ApiError(`The planner hit an error (${res.status}). Try again in a moment.`);
+  if (!res.ok) {
+    // The backend sends a user-facing message in `detail` (e.g. when the AI planner fails).
+    const body = await res.json().catch(() => null);
+    const detail = typeof body?.detail === "string" ? body.detail : null;
+    throw new ApiError(detail ?? `The planner hit an error (${res.status}). Try again in a moment.`);
+  }
   return res.json();
 }

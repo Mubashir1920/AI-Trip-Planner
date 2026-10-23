@@ -16,7 +16,7 @@ class Settings(BaseSettings):
 
     # Both providers are available at once; each graph node picks the one it needs.
     groq_model: str = "openai/gpt-oss-120b"
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
 
     # API keys — passed explicitly to the chat models in llm.py.
     groq_api_key: str = ""

@@ -16,11 +16,48 @@ export type TripRequest = {
   currency: Currency;
 };
 
-export type PlanStub = {
-  message: string;
+export type PlanItem = {
+  time_of_day: "morning" | "afternoon" | "evening";
+  category: "activity" | "food" | "transport";
+  title: string;
+  description: string;
+  estimated_cost: number; // whole group, trip currency
+};
+
+export type DayPlan = {
+  day: number;
+  title: string;
+  items: PlanItem[];
+};
+
+export type Accommodation = {
+  area: string;
+  suggestion: string;
+  nightly_cost: number; // whole group, trip currency
+};
+
+export type Itinerary = {
+  summary: string;
+  accommodation: Accommodation;
+  days: DayPlan[];
+  tips: string[];
+};
+
+/** Calculated by the backend in Python from the itinerary's estimates. */
+export type BudgetBreakdown = {
+  accommodation: number;
+  food: number;
+  activities: number;
+  transport: number;
+  total: number;
+  remaining: number; // negative when over budget
+  over_budget: boolean;
+};
+
+export type TripPlan = {
   trip: TripRequest;
-  days: number;
-  budget_per_person_per_day: number;
+  itinerary: Itinerary;
+  budget: BudgetBreakdown;
 };
 
 export type Health = {
@@ -54,7 +91,7 @@ export type PlanStatus =
   | { kind: "idle" }
   | { kind: "working"; trip: TripRequest }
   | { kind: "failed"; trip: TripRequest; message: string; retryable: boolean }
-  | { kind: "done"; plan: PlanStub };
+  | { kind: "done"; plan: TripPlan };
 
 /** Result of the backend health check shown in the footer. */
 export type HealthStatus = { kind: "loading" } | { kind: "ok"; health: Health } | { kind: "error" };

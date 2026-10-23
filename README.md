@@ -37,8 +37,10 @@ backend/
   app/
     main.py     # FastAPI app, CORS, routes (/api/health, /api/plan)
     config.py   # settings from backend/.env (models, keys)
-    llm.py      # get_llm("groq") / get_llm("gemini") — both usable at once
-    schemas.py  # TripRequest (validated input) and response models
+    llm.py      # get_llm(provider), structured_llm(schema, primary, fallback)
+    graph.py    # LangGraph: overview (Gemini) -> days (Groq) -> budget (Python)
+    budget.py   # budget totals, calculated in Python from the estimates
+    schemas.py  # TripRequest (input), node outputs, TripPlan (response)
 frontend/
   src/
     app/          # pages (App Router)

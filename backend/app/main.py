@@ -1,9 +1,10 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
+from app.graph import PlannerError, plan_trip
 from app.llm import providers_configured
-from app.schemas import PlanStub, TripRequest
+from app.schemas import TripPlan, TripRequest
 
 settings = get_settings()
 
@@ -25,11 +26,10 @@ def health():
 
 
 @app.post("/api/plan")
-def create_plan(trip: TripRequest) -> PlanStub:
+def create_plan(trip: TripRequest) -> TripPlan:
     # FastAPI has already validated `trip`; invalid input never reaches here (it gets a 422).
-    return PlanStub(
-        message=f"Request received — the planner for {trip.destination} arrives in Phase 3.",
-        trip=trip,
-        days=trip.days,
-        budget_per_person_per_day=round(trip.budget / trip.travelers / trip.days, 2),
-    )
+    # A plain `def` runs in a worker thread, so the slow LLM call doesn't block other requests.
+    try:
+        return plan_trip(trip)
+    except PlannerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
