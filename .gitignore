@@ -1,0 +1,18 @@
+d# Repo-wide ignores. backend/ and frontend/ have their own .gitignore for
+# stack-specific files (.venv, node_modules, .next, ...).
+
+# secrets — keep the example templates
+
+
+# local Claude Code settings
+.claude/settings.local.json
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# editors
+.vscode/
+.idea/
+*.swp
