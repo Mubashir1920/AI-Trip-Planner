@@ -2,15 +2,17 @@
 
 import { useState, useSyncExternalStore } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { ApiError, CURRENCIES, createPlan, type Currency, type PlanStub } from "@/lib/api";
+import Spinner from "@/components/Spinner";
+import Ticket from "@/components/Ticket";
+import { money } from "@/lib/format";
 import {
-  localToday,
-  toTripRequest,
-  tripDays,
-  validateTrip,
-  type TripFormErrors,
+  CURRENCIES,
+  type Currency,
+  type TripFormField,
   type TripFormValues,
-} from "@/lib/validate";
+  type TripRequest,
+} from "@/lib/types";
+import { localToday, toTripRequest, tripDays, validateTrip } from "@/lib/validate";
 
 const EMPTY: TripFormValues = {
   destination: "",
@@ -24,172 +26,171 @@ const EMPTY: TripFormValues = {
 // "Today" only exists in the browser; during server prerender it is "" (no min date yet).
 const noSubscribe = () => () => {};
 
-export default function TripForm({ onPlanned }: { onPlanned: (plan: PlanStub) => void }) {
+/** Collects and validates trip details. Sending the request is the parent's job. */
+export default function TripForm({
+  busy,
+  serverErrors,
+  onEdit,
+  onSubmit,
+}: {
+  busy: boolean;
+  serverErrors: Record<string, string>; // field -> message from the API's validation
+  onEdit: (field: TripFormField) => void;
+  onSubmit: (trip: TripRequest) => void;
+}) {
   const today = useSyncExternalStore(noSubscribe, localToday, () => "");
   const [values, setValues] = useState<TripFormValues>(EMPTY);
-  const [touched, setTouched] = useState<Partial<Record<keyof TripFormValues, boolean>>>({});
+  const [touched, setTouched] = useState<Partial<Record<TripFormField, boolean>>>({});
   const [submitted, setSubmitted] = useState(false);
-  const [serverErrors, setServerErrors] = useState<TripFormErrors>({});
-  const [submitting, setSubmitting] = useState(false);
 
   const clientErrors = validateTrip(values, today);
   // Show a field's error once the user has left it or tried to submit; server errors always show.
-  const errorFor = (field: keyof TripFormValues) =>
+  const errorFor = (field: TripFormField) =>
     serverErrors[field] ?? ((touched[field] || submitted) && clientErrors[field]) ?? undefined;
 
-  const set = (field: keyof TripFormValues) => (value: string) => {
+  const set = (field: TripFormField) => (value: string) => {
     setValues((v) => ({ ...v, [field]: value }));
-    // Editing a field clears the server's error for it (and the general form error).
-    setServerErrors((errs) => ({ ...errs, [field]: undefined, form: undefined }));
+    onEdit(field);
   };
-  const blur = (field: keyof TripFormValues) => () => setTouched((t) => ({ ...t, [field]: true }));
-
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setSubmitted(true);
-    if (Object.keys(clientErrors).length > 0) return;
-
-    setSubmitting(true);
-    setServerErrors({});
-    try {
-      onPlanned(await createPlan(toTripRequest(values)));
-    } catch (err) {
-      const apiErr = err instanceof ApiError ? err : new ApiError("Unexpected error. Please try again.");
-      setServerErrors({ form: apiErr.message, ...apiErr.fieldErrors });
-    } finally {
-      setSubmitting(false);
-    }
-  }
+  const blur = (field: TripFormField) => () => setTouched((t) => ({ ...t, [field]: true }));
 
   const days = tripDays(values.start_date, values.end_date);
-  const showDays = days !== null && !clientErrors.start_date && !clientErrors.end_date;
+  const datesValid = days !== null && !clientErrors.start_date && !clientErrors.end_date;
+  const perDay =
+    datesValid && !clientErrors.budget && !clientErrors.travelers
+      ? Number(values.budget) / Number(values.travelers) / days
+      : null;
 
   return (
     <form
-      onSubmit={handleSubmit}
+      onSubmit={(e) => {
+        e.preventDefault();
+        setSubmitted(true);
+        if (Object.keys(clientErrors).length === 0) onSubmit(toTripRequest(values));
+      }}
       noValidate
-      className="w-full rounded-3xl border border-zinc-200 bg-white p-6 shadow-sm sm:p-8"
+      aria-busy={busy}
     >
-      <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-        <Field
-          label="Destination"
-          hint="City or country, e.g. Istanbul or Japan"
-          error={errorFor("destination")}
-          className="sm:col-span-2"
-        >
-          <input
-            type="text"
-            value={values.destination}
-            onChange={(e) => set("destination")(e.target.value)}
-            onBlur={blur("destination")}
-            placeholder="Where to?"
-            autoComplete="off"
-            className={inputClass(errorFor("destination"))}
-          />
-        </Field>
+      <fieldset disabled={busy} className="contents">
+        <Ticket
+          main={
+            <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
+              <FormField
+                label="Destination"
+                hint="A city or a country, like Istanbul or Japan"
+                error={errorFor("destination")}
+                className="sm:col-span-2"
+              >
+                <input
+                  type="text"
+                  value={values.destination}
+                  onChange={(e) => set("destination")(e.target.value)}
+                  onBlur={blur("destination")}
+                  placeholder="Where to?"
+                  autoComplete="off"
+                  className={`${inputClass(errorFor("destination"))} font-wide text-xl font-semibold`}
+                />
+              </FormField>
 
-        <Field label="Start date" hint="Your first day there" error={errorFor("start_date")}>
-          <input
-            type="date"
-            value={values.start_date}
-            min={today || undefined}
-            onChange={(e) => set("start_date")(e.target.value)}
-            onBlur={blur("start_date")}
-            className={inputClass(errorFor("start_date"))}
-          />
-        </Field>
+              <FormField label="Depart" hint="Your first day there" error={errorFor("start_date")}>
+                <input
+                  type="date"
+                  value={values.start_date}
+                  min={today || undefined}
+                  onChange={(e) => set("start_date")(e.target.value)}
+                  onBlur={blur("start_date")}
+                  className={inputClass(errorFor("start_date"))}
+                />
+              </FormField>
 
-        <Field
-          label="End date"
-          hint={showDays ? `${days} day${days === 1 ? "" : "s"}` : "Up to 30 days"}
-          error={errorFor("end_date")}
-        >
-          <input
-            type="date"
-            value={values.end_date}
-            min={values.start_date || today || undefined}
-            onChange={(e) => set("end_date")(e.target.value)}
-            onBlur={blur("end_date")}
-            className={inputClass(errorFor("end_date"))}
-          />
-        </Field>
+              <FormField
+                label="Return"
+                hint={datesValid ? `${days} day${days === 1 ? "" : "s"} in total` : "Trips of up to 30 days"}
+                error={errorFor("end_date")}
+              >
+                <input
+                  type="date"
+                  value={values.end_date}
+                  min={values.start_date || today || undefined}
+                  onChange={(e) => set("end_date")(e.target.value)}
+                  onBlur={blur("end_date")}
+                  className={inputClass(errorFor("end_date"))}
+                />
+              </FormField>
 
-        <Field label="Travelers" hint="1 to 20 people" error={errorFor("travelers")}>
-          <input
-            type="number"
-            inputMode="numeric"
-            min={1}
-            max={20}
-            value={values.travelers}
-            onChange={(e) => set("travelers")(e.target.value)}
-            onBlur={blur("travelers")}
-            className={inputClass(errorFor("travelers"))}
-          />
-        </Field>
+              <FormField label="Travelers" hint="Everyone sharing the budget, 1 to 20" error={errorFor("travelers")}>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={20}
+                  value={values.travelers}
+                  onChange={(e) => set("travelers")(e.target.value)}
+                  onBlur={blur("travelers")}
+                  className={inputClass(errorFor("travelers"))}
+                />
+              </FormField>
+            </div>
+          }
+          stub={
+            <div className="flex flex-1 flex-col gap-4">
+              <FormField label="Total budget" hint="Stay, food, activities and local transport" error={errorFor("budget")}>
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    min={0}
+                    step="any"
+                    value={values.budget}
+                    onChange={(e) => set("budget")(e.target.value)}
+                    onBlur={blur("budget")}
+                    placeholder="2000"
+                    className={`${inputClass(errorFor("budget"))} min-w-0 flex-1 tabular-nums`}
+                  />
+                  <select
+                    aria-label="Currency"
+                    value={values.currency}
+                    onChange={(e) => set("currency")(e.target.value as Currency)}
+                    className={`${inputClass(errorFor("currency"))} w-22 shrink-0`}
+                  >
+                    {CURRENCIES.map((c) => (
+                      <option key={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+              </FormField>
 
-        <Field label="Total budget" hint="For the whole group, all costs" error={errorFor("budget")}>
-          <div className="flex gap-2">
-            <input
-              type="number"
-              inputMode="decimal"
-              min={0}
-              step="any"
-              value={values.budget}
-              onChange={(e) => set("budget")(e.target.value)}
-              onBlur={blur("budget")}
-              placeholder="2000"
-              className={`${inputClass(errorFor("budget"))} min-w-0 flex-1`}
-            />
-            <select
-              aria-label="Currency"
-              value={values.currency}
-              onChange={(e) => set("currency")(e.target.value as Currency)}
-              className={`${inputClass(errorFor("currency"))} w-24`}
-            >
-              {CURRENCIES.map((c) => (
-                <option key={c}>{c}</option>
-              ))}
-            </select>
-          </div>
-        </Field>
-      </div>
+              <div className="rounded-2xl bg-accent-soft px-4 py-3">
+                <p className="text-sm text-muted">Per person, per day</p>
+                <p className="font-wide text-2xl font-semibold tabular-nums">
+                  {perDay !== null ? money(perDay, values.currency) : "—"}
+                </p>
+              </div>
 
-      <AnimatePresence>
-        {serverErrors.form && (
-          <motion.p
-            role="alert"
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
-            className="mt-5 overflow-hidden rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700"
-          >
-            {serverErrors.form}
-          </motion.p>
-        )}
-      </AnimatePresence>
-
-      <motion.button
-        type="submit"
-        disabled={submitting}
-        whileTap={{ scale: 0.98 }}
-        className="mt-6 w-full rounded-xl bg-zinc-900 px-5 py-3 font-medium text-white transition-colors hover:bg-zinc-700 disabled:cursor-wait disabled:opacity-60"
-      >
-        {submitting ? "Planning…" : "Plan my trip"}
-      </motion.button>
+              <motion.button
+                type="submit"
+                whileTap={{ scale: 0.98 }}
+                className="mt-auto flex items-center justify-center gap-2 rounded-xl bg-accent px-5 py-3 font-semibold text-on-accent transition-colors hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-accent/30 disabled:cursor-wait disabled:opacity-70"
+              >
+                {busy && <Spinner />}
+                {busy ? "Planning…" : "Plan my trip"}
+              </motion.button>
+            </div>
+          }
+        />
+      </fieldset>
     </form>
   );
 }
 
 function inputClass(error?: string | false) {
-  // No width here: inputs stretch to fill the Field column; the budget row sets its own widths.
-  return `rounded-xl border bg-white px-3.5 py-2.5 text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:ring-4 ${
-    error
-      ? "border-rose-400 focus:ring-rose-100"
-      : "border-zinc-300 focus:border-zinc-900 focus:ring-zinc-100"
+  // No width here: inputs stretch to fill the FormField column; the budget row sets its own widths.
+  return `rounded-xl border bg-surface px-3.5 py-2.5 text-ink outline-none transition placeholder:text-muted/70 focus:ring-4 disabled:opacity-60 ${
+    error ? "border-danger focus:ring-danger/20" : "border-line focus:border-accent focus:ring-accent/20"
   }`;
 }
 
-function Field({
+function FormField({
   label,
   hint,
   error,
@@ -204,7 +205,7 @@ function Field({
 }) {
   return (
     <label className={`flex min-w-0 flex-col gap-1.5 ${className}`}>
-      <span className="text-sm font-medium text-zinc-700">{label}</span>
+      <span className="text-sm font-medium text-muted">{label}</span>
       {children}
       <AnimatePresence mode="wait" initial={false}>
         <motion.span
@@ -213,7 +214,7 @@ function Field({
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.15 }}
-          className={`min-h-5 text-xs ${error ? "text-rose-600" : "text-zinc-500"}`}
+          className={`min-h-5 text-xs ${error ? "text-danger" : "text-muted"}`}
         >
           {error || hint}
         </motion.span>

@@ -42,7 +42,10 @@ backend/
 frontend/
   src/
     app/          # pages (App Router)
-    components/   # Planner (form -> result), TripForm, BackendStatus, FadeIn
-    lib/api.ts    # every call to the backend + types mirroring schemas.py
+    components/   # Planner (runs the request) -> TripForm, AgentActivity, PlanView
+                  # Ticket (boarding-pass card), Spinner, BackendStatus, FadeIn, MotionProvider
+    lib/types.ts  # every shared type (mirrors schemas.py) + UI state types
+    lib/api.ts    # every call to the backend
     lib/validate.ts # client-side copy of the TripRequest rules
+    lib/format.ts   # money and date formatting
 ```

@@ -1,50 +1,40 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
-import { getHealth, type Health } from "@/lib/api";
+import { getHealth } from "@/lib/api";
+import type { HealthStatus } from "@/lib/types";
 
-type State =
-  | { kind: "loading" }
-  | { kind: "ok"; health: Health }
-  | { kind: "error"; message: string };
+const label = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
+/** Small footer line showing whether the API and its LLM providers are ready. */
 export default function BackendStatus() {
-  const [state, setState] = useState<State>({ kind: "loading" });
+  const [state, setState] = useState<HealthStatus>({ kind: "loading" });
 
   useEffect(() => {
     getHealth()
       .then((health) => setState({ kind: "ok", health }))
-      .catch((err: Error) => setState({ kind: "error", message: err.message }));
+      .catch(() => setState({ kind: "error" }));
   }, []);
 
-  const dot =
-    state.kind === "ok" ? "bg-emerald-500" : state.kind === "error" ? "bg-rose-500" : "bg-zinc-400";
+  let dot = "bg-muted";
+  let text = "Checking the planner…";
+  if (state.kind === "error") {
+    dot = "bg-danger";
+    text = "Planner offline. Start the backend to plan trips.";
+  } else if (state.kind === "ok") {
+    const providers = Object.entries(state.health.llm_providers);
+    const missing = providers.filter(([, ok]) => !ok).map(([name]) => label(name));
+    const ready = providers.filter(([, ok]) => ok).map(([name]) => label(name));
+    dot = missing.length ? "bg-danger" : "bg-ok";
+    text = missing.length
+      ? `Planner online, but missing an API key for ${missing.join(" and ")}.`
+      : `Planner online with ${ready.join(" and ")}.`;
+  }
 
   return (
-    <div className="inline-flex items-center gap-2.5 rounded-full border border-zinc-200 bg-white/70 px-4 py-2 text-sm text-zinc-600 backdrop-blur">
-      <span className="relative flex size-2">
-        {state.kind === "loading" && (
-          <span className="absolute inline-flex size-full animate-ping rounded-full bg-zinc-400 opacity-75" />
-        )}
-        <span className={`relative inline-flex size-2 rounded-full ${dot}`} />
-      </span>
-      <AnimatePresence mode="wait">
-        <motion.span
-          key={state.kind}
-          initial={{ opacity: 0, y: 4 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -4 }}
-          transition={{ duration: 0.2 }}
-        >
-          {state.kind === "loading" && "Connecting to backend…"}
-          {state.kind === "ok" &&
-            `Backend connected · ${Object.entries(state.health.llm_providers)
-              .map(([name, configured]) => `${name} ${configured ? "✓" : "(no key)"}`)
-              .join(" · ")}`}
-          {state.kind === "error" && `Backend unreachable — ${state.message}`}
-        </motion.span>
-      </AnimatePresence>
-    </div>
+    <p role="status" className="flex items-center gap-2 text-sm text-muted">
+      <span className={`size-2 shrink-0 rounded-full ${dot}`} />
+      {text}
+    </p>
   );
 }

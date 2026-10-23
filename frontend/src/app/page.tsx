@@ -4,21 +4,24 @@ import Planner from "@/components/Planner";
 
 export default function Home() {
   return (
-    <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center gap-10 px-4 py-16 sm:py-24">
-      <FadeIn className="flex flex-col items-center gap-4 text-center">
-        <h1 className="text-4xl font-semibold tracking-tight text-zinc-900 sm:text-5xl">
+    <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-10 px-4 py-12 sm:px-6 sm:py-16">
+      <FadeIn className="flex flex-col gap-4">
+        <h1 className="font-wide text-4xl leading-[1.05] font-bold tracking-tight text-balance sm:text-5xl">
           Plan a trip that fits your budget
         </h1>
-        <p className="text-lg text-zinc-500">
-          Tell us where, when, and how much. We&apos;ll draft a day-by-day itinerary.
+        <p className="max-w-xl text-lg text-muted text-pretty">
+          Enter where you&apos;re going, when, and what you can spend. You&apos;ll get a day-by-day
+          plan with every cost estimated against your budget.
         </p>
       </FadeIn>
 
-      <FadeIn delay={0.1} className="w-full">
+      <FadeIn delay={0.15}>
         <Planner />
       </FadeIn>
 
-      <BackendStatus />
+      <footer className="mt-auto">
+        <BackendStatus />
+      </footer>
     </main>
   );
 }

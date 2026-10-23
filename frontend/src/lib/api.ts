@@ -1,43 +1,22 @@
 // All calls to the FastAPI backend go through here.
+import type { Health, PlanStub, TripRequest, ValidationDetail } from "@/lib/types";
+
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8010";
 
-export type Health = {
-  status: string;
-  llm_providers: Record<string, boolean>; // provider name -> API key configured
-};
-
-// Mirrors backend/app/schemas.py — keep the two in sync.
-export const CURRENCIES = ["USD", "EUR", "GBP", "PKR", "AED", "SAR", "INR", "TRY", "JPY"] as const;
-export type Currency = (typeof CURRENCIES)[number];
-export const MAX_TRIP_DAYS = 30;
-
-export type TripRequest = {
-  destination: string;
-  start_date: string; // YYYY-MM-DD
-  end_date: string;
-  travelers: number;
-  budget: number;
-  currency: Currency;
-};
-
-export type PlanStub = {
-  message: string;
-  trip: TripRequest;
-  days: number;
-  budget_per_person_per_day: number;
-};
-
-/** Error from the API. `fieldErrors` maps a TripRequest field (or "form") to a message. */
+/**
+ * Error from the API. `fieldErrors` maps a TripRequest field (or "form") to a message.
+ * `retryable` is true when sending the same request again might work (network / server errors),
+ * false when the input itself must change (validation errors).
+ */
 export class ApiError extends Error {
   constructor(
     message: string,
     public fieldErrors: Record<string, string> = {},
+    public retryable = true,
   ) {
     super(message);
   }
 }
-
-type ValidationDetail = { loc: (string | number)[]; msg: string };
 
 export async function getHealth(): Promise<Health> {
   const res = await fetch(`${API_URL}/api/health`, { cache: "no-store" });
@@ -54,18 +33,18 @@ export async function createPlan(trip: TripRequest): Promise<PlanStub> {
       body: JSON.stringify(trip),
     });
   } catch {
-    throw new ApiError("Can't reach the server. Is the backend running?");
+    throw new ApiError("Couldn't reach the planner. Check that the backend is running, then try again.");
   }
 
   if (res.status === 422) {
-    // FastAPI validation error: loc is ["body", "<field>"], or just ["body"] for cross-field rules.
+    // FastAPI validation error: map each detail to its form field ("form" when it has none).
     const { detail } = (await res.json()) as { detail: ValidationDetail[] };
     const fieldErrors: Record<string, string> = {};
     for (const { loc, msg } of detail) {
       fieldErrors[String(loc[1] ?? "form")] = msg.replace(/^Value error, /, "");
     }
-    throw new ApiError("Please fix the highlighted fields.", fieldErrors);
+    throw new ApiError("Some details need fixing before we can plan.", fieldErrors, false);
   }
-  if (!res.ok) throw new ApiError(`Something went wrong on the server (${res.status}).`);
+  if (!res.ok) throw new ApiError(`The planner hit an error (${res.status}). Try again in a moment.`);
   return res.json();
 }

@@ -1,19 +1,74 @@
 @import "tailwindcss";
 
+/* Design tokens: "airmail" palette. Components use these names (bg-surface, text-muted, …),
+   never raw colors, so light and dark mode stay in sync. */
 :root {
-  --background: #fafafa;
-  --foreground: #18181b;
+  color-scheme: light;
+  --paper: #f4f6fa;
+  --surface: #ffffff;
+  --ink: #14213d;
+  --muted: #5b6577;
+  --line: #d9dee7;
+  --accent: #2b59c3;
+  --accent-hover: #234aa3;
+  --on-accent: #ffffff;
+  --accent-soft: #e8eefb;
+  --danger: #c8372d;
+  --danger-soft: #fcebe9;
+  --ok: #1f8a5b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --paper: #0e1525;
+    --surface: #162036;
+    --ink: #e6ebf5;
+    --muted: #93a0b8;
+    --line: #2a3654;
+    --accent: #7ea2ff;
+    --accent-hover: #9bb8ff;
+    --on-accent: #0e1525;
+    --accent-soft: #1d2b4d;
+    --danger: #ff8a7f;
+    --danger-soft: #3a1f25;
+    --ok: #5fd39c;
+  }
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-paper: var(--paper);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-on-accent: var(--on-accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-ok: var(--ok);
+  --font-sans: var(--font-archivo);
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: var(--font-sans), system-ui, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-archivo), system-ui, sans-serif;
+}
+
+/* Wide Archivo for headings: the airport-signage voice of the app. */
+.font-wide {
+  font-stretch: 125%;
+}
+
+/* Remove number-input spinners; the fields are typed into, not clicked. */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
 }

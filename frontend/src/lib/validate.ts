@@ -1,16 +1,4 @@
-import { MAX_TRIP_DAYS, type Currency, type TripRequest } from "@/lib/api";
-
-// Raw form state: every input is a string until it's validated.
-export type TripFormValues = {
-  destination: string;
-  start_date: string;
-  end_date: string;
-  travelers: string;
-  budget: string;
-  currency: Currency;
-};
-
-export type TripFormErrors = Partial<Record<keyof TripFormValues | "form", string>>;
+import { MAX_TRIP_DAYS, type TripFormErrors, type TripFormValues, type TripRequest } from "@/lib/types";
 
 /** Local date as YYYY-MM-DD (toISOString would give the UTC date). */
 export function localToday(): string {
