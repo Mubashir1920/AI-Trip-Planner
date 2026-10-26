@@ -1,22 +1,10 @@
 // All calls to the FastAPI backend go through here.
-import type { Health, TripPlan, TripRequest, ValidationDetail } from "@/lib/types";
+import type { ChatEvent, ChatRequest, ChatThread, Health } from "@/lib/types";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8010";
 
-/**
- * Error from the API. `fieldErrors` maps a TripRequest field (or "form") to a message.
- * `retryable` is true when sending the same request again might work (network / server errors),
- * false when the input itself must change (validation errors).
- */
-export class ApiError extends Error {
-  constructor(
-    message: string,
-    public fieldErrors: Record<string, string> = {},
-    public retryable = true,
-  ) {
-    super(message);
-  }
-}
+/** An error with a message that's safe to show the user. */
+export class ApiError extends Error {}
 
 export async function getHealth(): Promise<Health> {
   const res = await fetch(`${API_URL}/api/health`, { cache: "no-store" });
@@ -24,32 +12,47 @@ export async function getHealth(): Promise<Health> {
   return res.json();
 }
 
-export async function createPlan(trip: TripRequest): Promise<TripPlan> {
+/** A saved conversation (empty if the thread is new). */
+export async function loadChat(threadId: string): Promise<ChatThread> {
+  const res = await fetch(`${API_URL}/api/chat/${encodeURIComponent(threadId)}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`Backend responded ${res.status}`);
+  return res.json();
+}
+
+/**
+ * Sends one chat turn and calls `onEvent` for each event the server streams back (server-sent
+ * events: "event: <type>" and "data: <json>" lines, with a blank line after each event).
+ * Throws ApiError if the turn couldn't start; problems during the turn arrive as "error" events.
+ */
+export async function streamChat(request: ChatRequest, onEvent: (event: ChatEvent) => void): Promise<void> {
   let res: Response;
   try {
-    res = await fetch(`${API_URL}/api/plan`, {
+    res = await fetch(`${API_URL}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(trip),
+      body: JSON.stringify(request),
     });
   } catch {
     throw new ApiError("Couldn't reach the planner. Check that the backend is running, then try again.");
   }
+  if (!res.ok || !res.body) {
+    throw new ApiError(`The planner hit an error (${res.status}). Try again in a moment.`);
+  }
 
-  if (res.status === 422) {
-    // FastAPI validation error: map each detail to its form field ("form" when it has none).
-    const { detail } = (await res.json()) as { detail: ValidationDetail[] };
-    const fieldErrors: Record<string, string> = {};
-    for (const { loc, msg } of detail) {
-      fieldErrors[String(loc[1] ?? "form")] = msg.replace(/^Value error, /, "");
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += value;
+    let end: number;
+    while ((end = buffer.indexOf("\n\n")) !== -1) {
+      const block = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      const type = /^event: (.+)$/m.exec(block)?.[1];
+      const data = JSON.parse(/^data: (.+)$/m.exec(block)?.[1] ?? "{}");
+      if (type === "message") onEvent({ type, message: data });
+      else if (type) onEvent({ type, ...data } as ChatEvent);
     }
-    throw new ApiError("Some details need fixing before we can plan.", fieldErrors, false);
   }
-  if (!res.ok) {
-    // The backend sends a user-facing message in `detail` (e.g. when the AI planner fails).
-    const body = await res.json().catch(() => null);
-    const detail = typeof body?.detail === "string" ? body.detail : null;
-    throw new ApiError(detail ?? `The planner hit an error (${res.status}). Try again in a moment.`);
-  }
-  return res.json();
 }

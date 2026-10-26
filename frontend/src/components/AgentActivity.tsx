@@ -2,16 +2,16 @@
 
 import { useEffect, useState } from "react";
 import Spinner from "@/components/Spinner";
-import type { TripRequest } from "@/lib/types";
+import type { Step } from "@/lib/types";
 
-// After this long, tell the user the planner is still working (LLM plans take a while).
-const SLOW_AFTER_MS = 3000;
+// After this long, tell the user the agent is still working (full plans take a while).
+const SLOW_AFTER_MS = 8000;
 
 /**
- * What the planner is doing while the user waits.
- * For now the steps are what the browser knows; Phase 7 streams real steps from each graph node.
+ * The agent's real steps for the current turn, streamed from the graph. The last step is the
+ * one running; the ones before it are done.
  */
-export default function AgentActivity({ trip }: { trip: TripRequest }) {
+export default function AgentActivity({ steps }: { steps: Step[] }) {
   const [slow, setSlow] = useState(false);
 
   useEffect(() => {
@@ -19,28 +19,28 @@ export default function AgentActivity({ trip }: { trip: TripRequest }) {
     return () => clearTimeout(timer);
   }, []);
 
-  const steps = [
-    { label: `Sent your trip to ${trip.destination}`, done: true },
-    { label: "Drafting your day-by-day plan", done: false },
-  ];
+  const shown = steps.length > 0 ? steps : [{ id: "send", label: "Sending your message" }];
 
   return (
     <section aria-live="polite" className="rounded-3xl bg-surface p-6 sm:p-8">
-      <h2 className="font-wide text-xl font-semibold">Planning your trip</h2>
+      <h2 className="font-wide text-lg font-semibold">Working on it</h2>
       <ol className="mt-4 flex flex-col gap-3">
-        {steps.map((step) => (
-          <li key={step.label} className={`flex items-center gap-3 ${step.done ? "text-muted" : ""}`}>
-            {step.done ? (
-              <span className="grid size-5 place-items-center rounded-full bg-ok text-xs text-surface">✓</span>
-            ) : (
-              <Spinner className="size-5 text-accent" />
-            )}
-            {step.label}
-          </li>
-        ))}
+        {shown.map((step, i) => {
+          const done = i < shown.length - 1;
+          return (
+            <li key={step.id} className={`flex items-center gap-3 ${done ? "text-muted" : ""}`}>
+              {done ? (
+                <span className="grid size-5 place-items-center rounded-full bg-ok text-xs text-surface">✓</span>
+              ) : (
+                <Spinner className="size-5 text-accent" />
+              )}
+              {step.label}
+            </li>
+          );
+        })}
       </ol>
       {slow && (
-        <p className="mt-4 text-sm text-muted">Still working. Detailed plans can take up to 30 seconds.</p>
+        <p className="mt-4 text-sm text-muted">Still working. A full plan can take up to a minute.</p>
       )}
     </section>
   );

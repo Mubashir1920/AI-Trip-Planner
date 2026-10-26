@@ -26,7 +26,7 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
       </section>
 
       <div className="grid gap-6 md:grid-cols-2">
-        <BudgetSummary budget={budget} limit={trip.budget} currency={cur} />
+        <BudgetSummary budget={budget} limit={trip.budget} estimated={trip.budget_is_estimate} currency={cur} />
 
         <section className="rounded-3xl bg-surface p-6 sm:p-8">
           <h3 className="font-wide text-lg font-semibold">Where to stay</h3>
@@ -59,10 +59,12 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
 function BudgetSummary({
   budget,
   limit,
+  estimated,
   currency,
 }: {
   budget: BudgetBreakdown;
   limit: number;
+  estimated: boolean; // the agent assumed the minimum budget because the user didn't give one
   currency: string;
 }) {
   const rows = [
@@ -84,6 +86,7 @@ function BudgetSummary({
           ? `Over budget by ${money(-budget.remaining, currency)}`
           : `${money(budget.remaining, currency)} left over`}
       </p>
+      {estimated && <p className="mt-1 text-sm text-muted">The budget is the agent&apos;s estimate of the minimum.</p>}
 
       <dl className="mt-5 flex flex-col gap-3">
         {rows.map(([label, amount]) => (

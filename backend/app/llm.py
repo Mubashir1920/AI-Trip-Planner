@@ -13,7 +13,9 @@ Provider = Literal["groq", "gemini"]
 PROVIDERS: tuple[Provider, ...] = ("groq", "gemini")
 
 # Fail fast instead of hanging: a slow or overloaded provider hands over to the fallback.
-TIMEOUT_SECONDS = 60
+# Gemini usually answers in 5-8 s but sometimes stalls for a minute, so it gets a shorter limit;
+# Groq writes the long day-by-day output, which can take longer on long trips.
+TIMEOUT_SECONDS: dict[Provider, int] = {"groq": 60, "gemini": 25}
 MAX_RETRIES = 1
 
 
@@ -28,7 +30,7 @@ def get_llm(provider: Provider) -> BaseChatModel:
         return ChatGroq(
             model=settings.groq_model,
             api_key=settings.groq_api_key,
-            timeout=TIMEOUT_SECONDS,
+            timeout=TIMEOUT_SECONDS["groq"],
             max_retries=MAX_RETRIES,
         )
 
@@ -38,7 +40,7 @@ def get_llm(provider: Provider) -> BaseChatModel:
         return ChatGoogleGenerativeAI(
             model=settings.gemini_model,
             google_api_key=settings.google_api_key,
-            timeout=TIMEOUT_SECONDS,
+            timeout=TIMEOUT_SECONDS["gemini"],
             max_retries=MAX_RETRIES,
         )
 

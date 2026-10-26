@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     google_api_key: str = ""
 
+    # Supabase Postgres connection string; conversations are saved there. Empty = kept in memory.
+    database_url: str = ""
+
     # Frontend origins allowed to call this API from the browser (CORS).
     cors_origins: list[str] = ["http://localhost:3000"]
 

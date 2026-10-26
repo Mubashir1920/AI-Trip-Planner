@@ -1,7 +1,7 @@
 // Every shared type in the frontend lives here.
 // API types mirror backend/app/schemas.py — keep the two in sync.
 
-// ---- API: request / response ----
+// ---- API: the trip and its plan ----
 
 export const CURRENCIES = ["USD", "EUR", "GBP", "PKR", "AED", "SAR", "INR", "TRY", "JPY"] as const;
 export type Currency = (typeof CURRENCIES)[number];
@@ -14,6 +14,8 @@ export type TripRequest = {
   travelers: number;
   budget: number;
   currency: Currency;
+  preferences: string; // interests, pace, requests from the chat
+  budget_is_estimate: boolean; // true when the agent assumed the minimum budget
 };
 
 export type PlanItem = {
@@ -60,38 +62,95 @@ export type TripPlan = {
   budget: BudgetBreakdown;
 };
 
+// ---- API: chat ----
+
+/** What the agent needs before it can plan; it asks about each one that's unknown. */
+export type QuestionField = "destination" | "dates" | "travelers" | "budget";
+
+export type Question = { field: QuestionField; text: string };
+
+export type Answers = Partial<Record<QuestionField, string>>;
+
+/** Values the user set in the Trip details panel. All optional; whatever is set is fixed. */
+export type TripDetails = {
+  destination: string;
+  start_date: string | null;
+  end_date: string | null;
+  travelers: number | null;
+  budget: number | null;
+};
+
+export type ChatRequest = {
+  thread_id: string; // one per conversation
+  message?: string;
+  answers?: Answers; // answers to the agent's questions
+  retry?: boolean; // re-run the step that failed
+  details: TripDetails;
+  currency: Currency; // the app-wide currency setting
+};
+
+/** One message as the chat shows it. */
+export type ChatMessage = {
+  id: string;
+  role: "user" | "agent";
+  text: string;
+  questions: Question[]; // the agent is asking these
+  answers: Answers | null; // the user's answers to the questions before it
+  plan: TripPlan | null; // the agent's plan
+};
+
+/** A saved conversation, for restoring the chat after a page reload. */
+export type ChatThread = {
+  messages: ChatMessage[];
+  waiting: boolean; // the agent is waiting for answers to its questions
+  details: TripDetails | null;
+};
+
+/** A step of the agent's work, shown in the activity panel while it runs. */
+export type Step = { id: string; label: string };
+
+/** What /api/chat streams back during one turn. */
+export type ChatEvent =
+  | ({ type: "step" } & Step)
+  | { type: "message"; message: ChatMessage }
+  | { type: "waiting" }
+  | { type: "error"; message: string }
+  | { type: "done" };
+
 export type Health = {
   status: string;
   llm_providers: Record<string, boolean>; // provider name -> API key configured
+  memory: "postgres" | "in-memory"; // where conversations are saved
 };
 
-/** One entry of FastAPI's 422 response: loc is ["body", "<field>"], or ["body"] for cross-field rules. */
-export type ValidationDetail = { loc: (string | number)[]; msg: string };
+// ---- Trip details panel ----
 
-// ---- Trip form ----
-
-/** Raw form state: every input is a string until it's validated. */
-export type TripFormValues = {
+/** Raw panel state: every input is a string until it's validated; "" means not set. */
+export type TripDetailsValues = {
   destination: string;
   start_date: string;
   end_date: string;
   travelers: string;
   budget: string;
-  currency: Currency;
 };
 
-export type TripFormField = keyof TripFormValues;
+export type TripDetailsField = keyof TripDetailsValues;
 
-export type TripFormErrors = Partial<Record<TripFormField | "form", string>>;
+export type TripDetailsErrors = Partial<Record<TripDetailsField, string>>;
 
 // ---- UI state ----
 
-/** Where a planning request is: drives what Planner shows under the form. */
-export type PlanStatus =
+/** The color theme on screen: chosen with ThemeToggle, or else the OS setting. */
+export type Theme = "light" | "dark";
+
+/** One turn of the chat as sent to the API (the rest of ChatRequest is added by Chat). */
+export type ChatTurn = Pick<ChatRequest, "message" | "answers" | "retry">;
+
+/** Where the current turn is: drives the activity panel and the error with "Try again". */
+export type ChatStatus =
   | { kind: "idle" }
-  | { kind: "working"; trip: TripRequest }
-  | { kind: "failed"; trip: TripRequest; message: string; retryable: boolean }
-  | { kind: "done"; plan: TripPlan };
+  | { kind: "working"; steps: Step[] }
+  | { kind: "failed"; message: string; retry: ChatTurn };
 
 /** Result of the backend health check shown in the footer. */
 export type HealthStatus = { kind: "loading" } | { kind: "ok"; health: Health } | { kind: "error" };

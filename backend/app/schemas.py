@@ -1,4 +1,4 @@
-"""Request/response shapes shared by the API and the planning graph."""
+"""Request/response shapes shared by the API and the chat graph."""
 
 from datetime import date
 from typing import Literal, Self
@@ -9,8 +9,11 @@ MAX_TRIP_DAYS = 30
 
 Currency = Literal["USD", "EUR", "GBP", "PKR", "AED", "SAR", "INR", "TRY", "JPY"]
 
+# What the agent needs before it can plan; each one it asks about when unknown.
+QuestionField = Literal["destination", "dates", "travelers", "budget"]
 
-# ---- Input ----
+
+# ---- The trip: worked out by the intake step, checked here ----
 
 
 class TripRequest(BaseModel):
@@ -20,6 +23,8 @@ class TripRequest(BaseModel):
     travelers: int = Field(ge=1, le=20)
     budget: float = Field(gt=0, description="Total budget for the whole group")
     currency: Currency = "USD"
+    preferences: str = Field(default="", max_length=500)  # interests, pace, requests from the chat
+    budget_is_estimate: bool = False  # True when the agent assumed the minimum budget
 
     @model_validator(mode="after")
     def check_dates(self) -> Self:
@@ -40,7 +45,66 @@ class TripRequest(BaseModel):
         return self.days - 1
 
 
+# ---- Chat input ----
+
+
+class TripDetails(BaseModel):
+    """Values the user set in the Trip details panel. All optional; whatever is set is fixed."""
+
+    destination: str = Field(default="", max_length=100)
+    start_date: date | None = None
+    end_date: date | None = None
+    travelers: int | None = Field(default=None, ge=1, le=20)
+    budget: float | None = Field(default=None, gt=0)
+
+
+class ChatRequest(BaseModel):
+    thread_id: str = Field(min_length=1, max_length=100)  # one per conversation
+    message: str = Field(default="", max_length=2000)
+    answers: dict[QuestionField, str] | None = None  # answers to the agent's questions
+    retry: bool = False  # re-run the step that failed
+    details: TripDetails = Field(default_factory=TripDetails)
+    currency: Currency = "PKR"  # the app-wide currency setting
+
+    @model_validator(mode="after")
+    def check_action(self) -> Self:
+        if not self.message.strip() and self.answers is None and not self.retry:
+            raise ValueError("Send a message, answers or retry")
+        return self
+
+
 # ---- What the LLMs must return (structured output). Descriptions are part of the prompt. ----
+
+
+class Question(BaseModel):
+    field: QuestionField
+    text: str = Field(description="One short, friendly question in your own words")
+
+
+class Intake(BaseModel):
+    """Output of the intake step: the trip as far as the conversation tells.
+    Unknown values are "" or 0 (not null), which every provider's structured output supports."""
+
+    destination: str = Field(description='City or country, e.g. "Istanbul". "" if not known yet')
+    start_date: str = Field(description='First day, YYYY-MM-DD. "" if not known yet')
+    end_date: str = Field(description='Last day, YYYY-MM-DD. "" if not known yet')
+    travelers: int = Field(description="Total people traveling, including the user. 0 if not known yet")
+    budget: float = Field(
+        description="Total budget for the whole group, in the trip currency. 0 if not known yet"
+    )
+    budget_is_estimate: bool = Field(
+        description="True when budget is your estimate of the minimum this trip needs"
+    )
+    preferences: str = Field(
+        description='Interests, pace and requests such as "make it cheaper", in one or two sentences. "" if none'
+    )
+    action: Literal["plan", "reply"] = Field(
+        description='"plan" if the latest message asks for a plan or changes the trip; "reply" if it only needs an answer'
+    )
+    reply: str = Field(description='Your answer when action is "reply", otherwise ""')
+    questions: list[Question] = Field(
+        description="One question for each of destination, dates, travelers and budget that is still unknown"
+    )
 
 
 class Accommodation(BaseModel):
@@ -110,10 +174,29 @@ class BudgetBreakdown(BaseModel):
     over_budget: bool
 
 
-# ---- Response ----
+# ---- Responses ----
 
 
 class TripPlan(BaseModel):
     trip: TripRequest
     itinerary: Itinerary
     budget: BudgetBreakdown
+
+
+class ChatMessage(BaseModel):
+    """One message as the chat UI shows it."""
+
+    id: str
+    role: Literal["user", "agent"]
+    text: str
+    questions: list[Question] = []  # the agent is asking these
+    answers: dict[str, str] | None = None  # the user's answers to the questions before it
+    plan: TripPlan | None = None  # the agent's plan
+
+
+class ChatThread(BaseModel):
+    """A saved conversation, for restoring the chat after a page reload."""
+
+    messages: list[ChatMessage]
+    waiting: bool  # True while the agent waits for answers to its questions
+    details: TripDetails | None

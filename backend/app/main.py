@@ -1,14 +1,32 @@
-from fastapi import FastAPI, HTTPException
+import json
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langgraph.types import Command
 
 from app.config import get_settings
-from app.graph import PlannerError, plan_trip
+from app.graph import PlannerError, build_graph, new_id
 from app.llm import providers_configured
-from app.schemas import TripPlan, TripRequest
+from app.memory import open_checkpointer
+from app.schemas import ChatMessage, ChatRequest, ChatThread
 
 settings = get_settings()
+logger = logging.getLogger("uvicorn.error")
 
-app = FastAPI(title="AI Trip Planner API")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # One graph for the app's lifetime; it saves every conversation through the checkpointer.
+    with open_checkpointer() as checkpointer:
+        app.state.graph = build_graph(checkpointer)
+        yield
+
+
+app = FastAPI(title="AI Trip Planner API", lifespan=lifespan)
 
 # The browser blocks cross-origin requests (localhost:3000 -> localhost:8010)
 # unless the API explicitly allows that origin.
@@ -22,14 +40,82 @@ app.add_middleware(
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "llm_providers": providers_configured()}
+    return {
+        "status": "ok",
+        "llm_providers": providers_configured(),
+        "memory": "postgres" if settings.database_url else "in-memory",
+    }
 
 
-@app.post("/api/plan")
-def create_plan(trip: TripRequest) -> TripPlan:
-    # FastAPI has already validated `trip`; invalid input never reaches here (it gets a 422).
-    # A plain `def` runs in a worker thread, so the slow LLM call doesn't block other requests.
-    try:
-        return plan_trip(trip)
-    except PlannerError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+def sse(event: str, data: dict) -> str:
+    """One server-sent event: a named event with a JSON payload."""
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def to_chat_message(message: AnyMessage) -> ChatMessage:
+    extra = message.additional_kwargs
+    return ChatMessage(
+        id=message.id or new_id(),
+        role="user" if isinstance(message, HumanMessage) else "agent",
+        text=message.content if isinstance(message.content, str) else "",
+        questions=extra.get("questions", []),
+        answers=extra.get("answers"),
+        plan=extra.get("plan"),
+    )
+
+
+@app.post("/api/chat")
+def chat(req: ChatRequest) -> StreamingResponse:
+    """Runs one turn of the conversation and streams what happens.
+
+    Events: step (a step started), message (the agent said something), waiting (the agent asked
+    questions and the graph is paused for answers), error, done.
+    """
+    graph = app.state.graph
+    config = {"configurable": {"thread_id": req.thread_id}}
+    if req.answers is not None:
+        run_input = Command(resume=req.answers)  # resume the paused ask step
+    elif req.retry:
+        run_input = None  # re-run from the step that failed
+    else:
+        run_input = {
+            "messages": [HumanMessage(req.message.strip(), id=new_id())],
+            "details": req.details,
+            "currency": req.currency,
+        }
+
+    def events():
+        try:
+            for mode, chunk in graph.stream(run_input, config, stream_mode=["custom", "updates"]):
+                if mode == "custom":
+                    yield sse("step", chunk)
+                    continue
+                for node, update in chunk.items():
+                    if node == "__interrupt__":
+                        yield sse("waiting", {})
+                    elif isinstance(update, dict):
+                        for message in update.get("messages", []):
+                            if isinstance(message, AIMessage):
+                                yield sse("message", to_chat_message(message).model_dump(mode="json"))
+        except PlannerError as exc:
+            # The user sees the friendly message; the log keeps the provider's real error.
+            logger.warning("Planner step failed: %s", exc, exc_info=exc.__cause__)
+            yield sse("error", {"message": str(exc)})
+        except Exception:
+            logger.exception("Chat turn failed")
+            yield sse("error", {"message": "Something went wrong on our side. Try again."})
+        yield sse("done", {})
+
+    # A plain generator runs in a worker thread, so slow LLM calls don't block other requests.
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/chat/{thread_id}")
+def load_chat(thread_id: str) -> ChatThread:
+    snapshot = app.state.graph.get_state({"configurable": {"thread_id": thread_id}})
+    values = snapshot.values or {}
+    return ChatThread(
+        messages=[to_chat_message(m) for m in values.get("messages", [])],
+        waiting=bool(snapshot.interrupts),
+        details=values.get("details"),
+    )

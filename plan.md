@@ -1,90 +1,145 @@
-# AI Trip Planner — Simple MVP Build Plan
+# AI Trip Planner — Build Plan
 
-## MVP goal
+## Product
 
-Build one working trip-planning product with a clean, responsive UI. A user enters trip details and gets a practical day-by-day itinerary with a clear budget summary.
+A chat-first trip planning agent. The user types a request in plain language, such as "Plan 4 days in Istanbul for two, around $1,500", and gets a day-by-day itinerary with a clear budget summary.
 
-Keep the first version deliberately small: one app, one planning flow, and only the integrations needed to make that flow useful. Run the application as we build it; do not create separate development, production, or testing phases. This is the goal of this MVP
+- **Chat input.** The main way in. No form to fill.
+- **Trip details button**, under the input. The user's own optional panel: destination, dates, travelers and budget. Anything set there is fixed and the agent doesn't ask about it.
+- **Currency is app-wide**, chosen in the top bar next to the theme toggle. The agent never asks for it.
+- **Questions only when needed (human in the loop).** For anything still missing (destination, dates, travelers, budget), the agent asks in its own words and the user types the answer. No preset options or example amounts.
+- **Budget fallback.** If the budget answer isn't usable ("not sure", blank), the agent plans for the minimum realistic budget for that place and says so.
+- **Changes in the same chat.** "Make it cheaper" or "add a day" updates the plan.
 
-## Phase 1 — Get the app running
+Run the app as we build it; no separate development, staging or production phases. Use both LLM providers (Groq and Gemini), split across graph steps. Label prices as estimates unless they come from a live provider.
 
-### Build 1.1: Minimal application setup
+## Done
 
-- Set up the frontend and backend using the project’s chosen stack.
-- Keep the codebase organized, but avoid creating modules, services, or infrastructure the MVP does not need.
-- Add only the configuration required to run the app and connect its AI provider.
-- Start the app and confirm the frontend can reach the backend.
+- **Phase 1 — App running.** FastAPI + Next.js, Groq and Gemini connected.
+- **Phase 2 — Trip request experience.** Trip form with validation (2.1), visual design with loading and error states (2.2).
+- **Phase 3 — Itinerary.** LangGraph flow overview → days → budget (3.1), budget math in Python (3.2), failure handling with retry (3.3).
+- **Phase 4 — Plan view.** Full plan with budget, stay, days and tips (4.1); the form stays editable above the plan for re-planning (4.2, except a "New trip" button). Also: light/dark theme toggle.
 
-**Outcome:** The application starts and displays its initial page.
+Phase 5 replaces the form-first flow of Phases 2–4 with chat. The planning graph, budget math, plan view and design carry over.
 
-## Phase 2 — Build the trip request experience
+## Phase 5 — Chat-first agent (done)
 
-### Build 2.1: Trip form
+### Build 5.1: Chat API with saved conversations
 
-- Collect destination, travel dates, number of travelers, total budget, and currency.
-- Add straightforward validation and helpful input hints.
-- Make the form responsive and easy to use on desktop and mobile.
+- `POST /api/chat` takes the message (or answers, or a retry), the conversation id (`thread_id`), the Trip details values and the app-wide currency.
+- It streams events back (SSE): progress steps, agent messages (text, questions or a plan), "waiting for answers", errors.
+- LangGraph's Postgres checkpointer saves every conversation in Supabase Postgres (`DATABASE_URL` in `backend/.env`). `GET /api/chat/{thread_id}` restores one after a reload, and "Try again" re-runs only the step that failed.
 
-### Build 2.2: Clean visual design
+### Build 5.2: Intake agent
 
-- Create a consistent visual style for the page, form controls, buttons, and feedback.
-- Add clear loading and error states without adding unnecessary screens.
+- Reads the conversation and works out the trip: destination, dates, travelers, budget, interests, pace and requests.
+- Values set in Trip details win. Amounts in another currency are converted to the app currency.
+- Gets today's date so "next month" or "the 14th" can be resolved. The `TripRequest` rules check the result.
 
-**Outcome:** A user can enter trip details and submit a valid request.
+### Build 5.3: Clarifying questions
 
-## Phase 3 — Generate the itinerary
+- When a required value is missing or invalid, the agent writes a question for each one; an `ask` step pauses the graph with `interrupt()` until the user answers in a question card.
+- The answers resume the graph and intake runs again, until the trip is complete. A past date or a too-long trip becomes a question that says why.
+- The budget is always asked first; only an unusable answer leads to the minimum-budget estimate.
 
-### Build 3.1: One planning flow
+### Build 5.4: Chat UI
 
-- Connect the request to one AI-powered planning flow; do not build a multi-agent system for the MVP.
-- Generate a day-by-day plan with suggested activities, meal ideas, and accommodation guidance.
-- Ask the planner to respect the user’s dates, traveler count, and budget.
+- Chat input, the conversation, question cards with a text box per question, and the plan shown as the agent's reply. `AgentActivity` shows the real progress steps.
+- Trip details button under the input opens the optional panel. Currency selector in the top bar.
+- The browser keeps the conversation id so a reload resumes the chat; "New trip" starts a fresh one.
 
-### Build 3.2: Budget summary
+### Build 5.5: Changes by chat
 
-- Return a simple breakdown for accommodation, food, activities, and transport.
-- Show the estimated total and remaining budget, or clearly flag an over-budget plan.
-- Label generated prices as estimates unless they come from a live provider.
+- A follow-up that changes the trip ("make it cheaper", "add a day") re-plans; the planner gets the previous plan's total to compare against. One that doesn't ("thanks") just gets a reply.
 
-### Build 3.3: Useful failure handling
+**Outcome:** "4 days in Istanbul for two from December 10, budget 400,000" gets a plan straight away. "Plan me a trip to Japan" gets questions for dates, travelers and budget.
 
-- Show a clear message if generation fails and let the user retry.
-- Do not show fabricated results as verified prices or availability.
+## Phase 6 — Smarter planning
 
-**Outcome:** Submitting trip details produces a useful itinerary and budget summary.
+### Build 6.1: Rebalance loop
 
-## Phase 4 — Show and refine the trip
+- After the budget step, a conditional edge sends plans that spend well under the budget (below about 80%) or over it to a `rebalance` step, then back to the budget step.
+- A counter stops it after 2 passes.
 
-### Build 4.1: Itinerary results
+### Build 6.2: Outline check
 
-- Present the trip overview, budget summary, and itinerary grouped by day.
-- Make costs, descriptions, and any available links easy to scan.
-- Keep the results page visually consistent with the trip form.
+- Before the slow day-by-day step, the agent shows the outline (where to stay, day themes) as a question card: "Plan the days" or "Change something".
 
-### Build 4.2: Simple changes
+### Build 6.3: Re-plan only what changed
 
-- Let the user return to the form, adjust trip details, and generate an updated plan.
-- Provide a clear way to start a new trip.
+- "Swap day 2" redoes day 2; a budget change goes to rebalance; nothing else is re-run.
 
-**Outcome:** A user can review a complete plan and refine it by changing their request.
+**Outcome:** Plans use the budget well, and changes are fast.
 
-## Phase 5 — Add only essential live travel data
+## Phase 7 — Live web research (Tavily)
 
-### Build 5.1: Connect a provider when ready
+### Build 7.1: Research step
 
-- Add a live travel-data provider only where it materially improves the MVP, such as lodging or flight search.
-- Keep provider results clearly distinguishable from AI-generated suggestions and estimates.
-- If provider access is unavailable, keep itinerary generation usable and explain which details are estimates.
+- Looks up areas to stay with price ranges, attractions with entry fees, and local transport costs, keeping the source links.
 
-**Outcome:** The app can show live information for supported categories without making the rest of the product depend on it.
+### Build 7.2: Sources on items
 
-## Not included in the first MVP
+- The planning steps get the findings. Items backed by a source show a link; everything else stays labelled as an AI estimate.
 
-- Multiple specialized agents or complex graph workflows.
-- User accounts, long-term session storage, or background job queues.
-- RAG, vector databases, and large review-data ingestion.
-- Redis, PostgreSQL, Kubernetes, or other production infrastructure unless a concrete MVP need arises.
-- PDF and calendar exports, public sharing, maps, and multiple languages.
-- Separate test, staging, and production build phases.
+### Build 7.3: Works without it
 
-Add these only after the basic trip-planning experience is running and its users need them.
+- With no key, or if Tavily fails, the plan is still made and says which details are estimates.
+
+**Outcome:** Real places and recent prices with links, kept apart from AI guesses.
+
+## Phase 8 — Real flights and hotels
+
+Provider choice happens when this phase starts. Amadeus closed its self-service APIs on July 17, 2026, and Booking.com's API is for contracted partners only. Open options: Duffel or Google Flights data via SerpApi (flights); LiteAPI or SerpApi Google Hotels (hotels).
+
+### Build 8.1: Hotels agent
+
+- Searches by area, dates, guests and price; returns the best options with real nightly prices and booking links, replacing the guessed stay cost.
+
+### Build 8.2: Flights agent
+
+- Asks where the user is flying from, searches flights, and adds a flights line to the budget (today the budget leaves flights out).
+
+### Build 8.3: Pick an option
+
+- The top 3 hotels and flights appear as question cards; the choice goes into the plan.
+
+### Build 8.4: Search in parallel
+
+- Hotels and flights are searched at the same time (parallel branches in the graph). Live prices are labelled apart from estimates, and the plan still works if a provider fails.
+
+**Outcome:** Stay and flight costs come from real offers, with booking links.
+
+## Phase 9 — Traveler reviews (Pinecone)
+
+### Build 9.1: Load reviews
+
+- Load a public reviews dataset: split it into chunks, embed them, and store them in Pinecone, one namespace per city.
+
+### Build 9.2: Search reviews
+
+- A tool that finds and ranks the reviews most relevant to a question.
+
+### Build 9.3: Show them
+
+- "What travelers say" on stays and activities, with sources. Only places in the dataset have reviews.
+
+**Outcome:** Recommendations backed by what real travelers said.
+
+## Phase 10 — PDF export
+
+### Build 10.1: Print layout
+
+- A clean layout of the plan for paper.
+
+### Build 10.2: Download PDF
+
+- A "Download PDF" button on the plan.
+
+**Outcome:** The user can save or share the plan as a PDF.
+
+## Not included
+
+- Booking inside the app (payments, passenger details). Phase 8 covers search and booking links.
+- User accounts and sign-in.
+- Redis, Kubernetes, background job queues.
+- Calendar export, public sharing, maps, multiple languages.

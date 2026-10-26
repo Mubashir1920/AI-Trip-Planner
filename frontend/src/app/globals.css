@@ -1,39 +1,39 @@
 @import "tailwindcss";
 
 /* Design tokens: "airmail" palette. Components use these names (bg-surface, text-muted, …),
-   never raw colors, so light and dark mode stay in sync. */
+   never raw colors, so light and dark mode stay in sync.
+   Each token is light-dark(light value, dark value): the browser picks one from the page's
+   color-scheme, which follows the OS until the theme toggle saves a choice. */
 :root {
-  color-scheme: light;
-  --paper: #f4f6fa;
-  --surface: #ffffff;
-  --ink: #14213d;
-  --muted: #5b6577;
-  --line: #d9dee7;
-  --accent: #2b59c3;
-  --accent-hover: #234aa3;
-  --on-accent: #ffffff;
-  --accent-soft: #e8eefb;
-  --danger: #c8372d;
-  --danger-soft: #fcebe9;
-  --ok: #1f8a5b;
+  color-scheme: light dark;
+  --paper: light-dark(#f4f6fa, #0e1525);
+  --surface: light-dark(#ffffff, #162036);
+  --ink: light-dark(#14213d, #e6ebf5);
+  --muted: light-dark(#5b6577, #93a0b8);
+  --line: light-dark(#d9dee7, #2a3654);
+  --accent: light-dark(#2b59c3, #7ea2ff);
+  --accent-hover: light-dark(#234aa3, #9bb8ff);
+  --on-accent: light-dark(#ffffff, #0e1525);
+  --accent-soft: light-dark(#e8eefb, #1d2b4d);
+  --danger: light-dark(#c8372d, #ff8a7f);
+  --danger-soft: light-dark(#fcebe9, #3a1f25);
+  --ok: light-dark(#1f8a5b, #5fd39c);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --paper: #0e1525;
-    --surface: #162036;
-    --ink: #e6ebf5;
-    --muted: #93a0b8;
-    --line: #2a3654;
-    --accent: #7ea2ff;
-    --accent-hover: #9bb8ff;
-    --on-accent: #0e1525;
-    --accent-soft: #1d2b4d;
-    --danger: #ff8a7f;
-    --danger-soft: #3a1f25;
-    --ok: #5fd39c;
-  }
+/* A choice saved by ThemeToggle (set as data-theme on <html>) overrides the OS setting. */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+/* ThemeToggle reveals the new theme in a circle growing from the button (a view transition).
+   Turn off the default cross-fade so only that reveal plays. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
 }
 
 @theme inline {
