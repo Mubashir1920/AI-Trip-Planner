@@ -87,6 +87,7 @@ export type ChatRequest = {
   retry?: boolean; // re-run the step that failed
   details: TripDetails;
   currency: Currency; // the app-wide currency setting
+  today?: string; // the user's local date (YYYY-MM-DD)
 };
 
 /** One message as the chat shows it. */

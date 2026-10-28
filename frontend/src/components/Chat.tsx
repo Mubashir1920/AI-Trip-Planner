@@ -83,7 +83,13 @@ export default function Chat() {
     let failed: ChatStatus | null = null;
     try {
       await streamChat(
-        { thread_id: threadId, currency, details: toTripDetails(details, validateDetails(details, today)), ...turn },
+        {
+          thread_id: threadId,
+          currency,
+          today: today || undefined,
+          details: toTripDetails(details, validateDetails(details, today)),
+          ...turn,
+        },
         (event) => {
           if (event.type === "step") {
             const step = { id: event.id, label: event.label };
