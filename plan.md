@@ -34,7 +34,8 @@ Phase 5 replaces the form-first flow of Phases 2–4 with chat. The planning gra
 
 - Reads the conversation and works out the trip: destination, dates, travelers, budget, interests, pace and requests.
 - Values set in Trip details win. Amounts in another currency are converted to the app currency.
-- Gets today's date so "next month" or "the 14th" can be resolved. The `TripRequest` rules check the result.
+- Gets the user's local date and a small calendar (tomorrow, next week, next month…) worked out in Python, so "next month" or "the 14th" resolve correctly. The `TripRequest` rules check the result, against the user's date.
+- Reads only the latest 20 messages; when older ones are left out, the last planned trip stands in for them.
 
 ### Build 5.3: Clarifying questions
 
@@ -54,16 +55,41 @@ Phase 5 replaces the form-first flow of Phases 2–4 with chat. The planning gra
 
 **Outcome:** "4 days in Istanbul for two from December 10, budget 400,000" gets a plan straight away. "Plan me a trip to Japan" gets questions for dates, travelers and budget.
 
+## Agent code structure (done, before Phase 6)
+
+`graph.py` moved into the `backend/app/agent/` package, with no change in behavior:
+
+- `graph.py`: every node and the wiring (`build_graph()`), in one file so the whole flow reads top to bottom.
+- `state.py`: `TripState`. New state keys go here.
+- `common.py`: `announce()`, `ask_llm()` (model call with fallback and a user-safe error), `PlannerError`, `new_id()`.
+- `prompts.py`: every prompt, and `describe()` (the trip as prompt text).
+
+Rules for later phases:
+
+- A new step is a node function in `graph.py`, wired in `build_graph()`, with a label in `STEP_LABELS` if it should show in the activity panel.
+- External services get a thin client in `tools/` (Tavily, hotels, flights, Pinecone); the node calls it and turns the result into state.
+- Steps that run in parallel each write their own state key (or a key with a reducer), and catch their own failures so the plan is still made.
+
+## The agent's own questions (done, before Phase 6)
+
+- Intake works in three steps: the model reads the conversation (`read_request`), Python checks the trip (`check_trip`, with the budget rule in `choose_budget`), then `questions_to_ask` builds the questions.
+- Python still asks about every missing or invalid required value. The model can add up to 3 questions of its own (one round per trip) when the answer would change the plan: how the group gets there and around, from which city, and special needs it has a hint about. It doesn't ask what's obvious (a trip abroad means flying).
+- The trip has a `transport` value ("driving their own car from Lahore"). With road or train travel, the journey there and back is a transport item on the first and last day (fuel for each car, or tickets), so it counts in the budget. Flights still don't.
+
+**Outcome:** "4 friends going to Murree next weekend in one car, budget 60,000" asks only which city they're driving from; the plan includes fuel both ways. "Istanbul for two…" plans straight away.
+
 ## Phase 6 — Smarter planning
 
 ### Build 6.1: Rebalance loop
 
 - After the budget step, a conditional edge sends plans that spend well under the budget (below about 80%) or over it to a `rebalance` step, then back to the budget step.
 - A counter stops it after 2 passes.
+- Code: `rebalance_node` and the routing function after `budget` in `graph.py`; the counter in `state.py`.
 
 ### Build 6.2: Outline check
 
 - Before the slow day-by-day step, the agent shows the outline (where to stay, day themes) as a question card: "Plan the days" or "Change something".
+- Code: a pause step with `interrupt()`, like `ask`, between `overview` and `days`.
 
 ### Build 6.3: Re-plan only what changed
 
@@ -76,6 +102,7 @@ Phase 5 replaces the form-first flow of Phases 2–4 with chat. The planning gra
 ### Build 7.1: Research step
 
 - Looks up areas to stay with price ranges, attractions with entry fees, and local transport costs, keeping the source links.
+- Code: `tools/tavily.py` (client) and a `research` node in `graph.py`; runs after intake, before overview.
 
 ### Build 7.2: Sources on items
 
@@ -105,7 +132,8 @@ Provider choice happens when this phase starts. Amadeus closed its self-service 
 
 ### Build 8.4: Search in parallel
 
-- Hotels and flights are searched at the same time (parallel branches in the graph). Live prices are labelled apart from estimates, and the plan still works if a provider fails.
+- Hotels and flights are searched at the same time (parallel branches in the graph), alongside research. Live prices are labelled apart from estimates, and the plan still works if a provider fails.
+- Code: `hotels` and `flights` nodes in `graph.py`, each writing its own state key; the graph fans out after intake and joins at overview.
 
 **Outcome:** Stay and flight costs come from real offers, with booking links.
 
@@ -118,6 +146,7 @@ Provider choice happens when this phase starts. Amadeus closed its self-service 
 ### Build 9.2: Search reviews
 
 - A tool that finds and ranks the reviews most relevant to a question.
+- Code: `tools/reviews.py`; a reviews step that runs as one more parallel branch.
 
 ### Build 9.3: Show them
 

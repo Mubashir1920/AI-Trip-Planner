@@ -5,8 +5,9 @@ import { motion } from "motion/react";
 import type { Answers, Question } from "@/lib/types";
 
 /**
- * The agent's questions (human in the loop): it asks in its own words and the user types each
- * answer. Leaving one blank is fine; for the budget, the agent then plans for the minimum.
+ * The agent's questions (human in the loop): what it must know to plan, plus any of its own (how
+ * they travel, who's going), in its own words; the user types each answer. Leaving one blank is
+ * fine; for the budget, the agent then plans for the minimum.
  * With `onSubmit` the card takes answers; without it, it shows the answers given (or none).
  */
 export default function QuestionCard({

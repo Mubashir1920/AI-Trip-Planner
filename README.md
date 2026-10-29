@@ -44,7 +44,11 @@ backend/
     config.py   # settings from backend/.env (models, keys, DATABASE_URL)
     memory.py   # checkpointer: Supabase Postgres, or memory without DATABASE_URL
     llm.py      # get_llm(provider), structured_llm(schema, primary, fallback)
-    graph.py    # chat graph: intake -> (ask, pauses for answers) -> overview -> days -> budget -> reply
+    agent/      # the chat agent (LangGraph): intake -> (ask, pauses for answers) -> overview -> days -> budget -> reply
+      graph.py    # every node (intake, ask, overview, days, budget, reply) + build_graph() wiring
+      state.py    # TripState: what the graph remembers per conversation
+      common.py   # announce(), ask_llm() (model call + fallback), PlannerError, new_id()
+      prompts.py  # every prompt, plus describe() (the trip as prompt text)
     budget.py   # budget totals, calculated in Python from the estimates
     schemas.py  # TripRequest, TripDetails, ChatRequest, LLM outputs, TripPlan, ChatMessage
 frontend/

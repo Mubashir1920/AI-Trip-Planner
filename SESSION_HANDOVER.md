@@ -1,17 +1,20 @@
 # Session handover — AI Trip Planner
 
-Last updated: 2026-10-24. Read this with [plan.md](plan.md) (build phases) and [README.md](README.md) (run commands, file layout).
+Last updated: 2026-10-29. Read this with [plan.md](plan.md) (build phases) and [README.md](README.md) (run commands, file layout).
 
 ## Where we are
 
 | Phase | Status |
 |---|---|
 | 1–4. App running, trip request, itinerary graph + budget math, plan view | Done (committed) |
-| 5. Chat-first agent: chat API saved in Supabase Postgres, intake agent, clarifying questions (HITL), chat UI, changes by chat | **Done (not committed)** |
+| 5. Chat-first agent: chat API saved in Supabase Postgres, intake agent, clarifying questions (HITL), chat UI, changes by chat | Done (committed in e503070) |
+| 5 follow-ups: user's local date + calendar in intake, last 20 messages only, kept budget estimate, `ask_llm()` errors | Done (not committed) |
+| Agent code structure: `backend/app/agent/` package (graph.py with all nodes; state, prompts, common helpers apart), no behavior change | Done (not committed) |
+| Agent's own questions: intake split into read → check → ask; the model adds up to 3 questions (one round per trip) about how they travel, from where, special needs; `transport` on the trip; road/train journey and fuel in the budget | Done (not committed) |
 | 6. Rebalance loop, outline check, partial re-plan | **Next** |
 | 7. Tavily · 8. Flights and hotels · 9. Pinecone reviews · 10. PDF | Not started |
 
-Not committed yet: Phase 5, the theme toggle, the switch to `@tailwindcss/postcss`, and the new plan. Ask before committing.
+The user makes all commits themselves. Never commit.
 
 ## How the user wants to work
 
@@ -36,7 +39,7 @@ Chat ─ ChatInput, TripDetailsPanel                  POST /api/chat  → SSE ev
      └ lib/api.ts streamChat() ── fetch stream ──►  GET  /api/health
 Top bar: CurrencySelect, ThemeToggle
 
-graph.py:  START → intake ─┬─ missing/invalid → ask (interrupt) → intake
+agent/:    START → intake ─┬─ missing/invalid → ask (interrupt) → intake
                            ├─ "reply" (no change) → END
                            └─ complete → overview → days → budget → reply → END
 ```
@@ -44,7 +47,7 @@ graph.py:  START → intake ─┬─ missing/invalid → ask (interrupt) → in
 - `TripState`: `messages` (add_messages), `details` (panel), `currency`, `trip` (TripRequest), `overview`, `days`, `budget`.
 - Questions live in `AIMessage.additional_kwargs["questions"]`, answers in `HumanMessage.additional_kwargs["answers"]`, plans in `AIMessage.additional_kwargs["plan"]`; `to_chat_message()` in `main.py` turns them into `ChatMessage` for the UI. The intake prompt sees only a plain-text transcript, so these extras never reach the LLM.
 - Resume after questions: `Command(resume=answers)`. "Try again" after an error: `graph.stream(None)` re-runs the failed step from the checkpoint.
-- Budget totals are computed in `budget.py`, never by the LLM. Budget covers stay, food, activities and local transport; **not flights**.
+- Budget totals are computed in `budget.py`, never by the LLM. Budget covers stay, food, activities and local transport, plus the journey there and back by road or train (fuel for their own car, or tickets) as transport items on the first and last day; **not flights**.
 
 ## Decisions and the reasons behind them
 
@@ -52,7 +55,8 @@ graph.py:  START → intake ─┬─ missing/invalid → ask (interrupt) → in
 - **Overview on Gemini, days on Groq**, keeping the provider split.
 - **Timeouts: Groq 60 s, Gemini 25 s**, `max_retries=1`. Gemini usually answers in 5–8 s but sometimes stalls for a minute.
 - **Days node: 3 attempts.** Groq sometimes returns too few days (more often with "make it cheaper"). Attempt 2 tells it what was wrong; attempt 3 uses Gemini, which returned complete days in every test.
-- **Code-level guard on the budget estimate:** an estimated minimum budget is only accepted after the agent has asked for the budget (`asked_about()` in `graph.py`).
+- **Code-level guard on the budget estimate:** an estimated minimum budget is only accepted after the agent has asked for the budget (`choose_budget()` with `asked_since_last_plan()` in `agent/graph.py`).
+- **The model's own questions (extra-1, extra-2…) are capped in Python:** at most 3, one round per trip (since the last plan), and only when intake's action is "plan". Required questions stay Python-decided. The intake prompt has PKR examples (Istanbul → flying, no questions; Murree by car → ask the city; Hunza → ask how and from where); without them Groq asked "how will you travel to Istanbul?" and catch-all "any preferences?" questions.
 - **"Make it cheaper" gets the previous plan's total** in the prompts; without it the re-plan came out pricier.
 - **Unknown values are `""`/`0` in the `Intake` schema, not null**, so Groq strict JSON schema mode accepts it.
 - **Checkpoint serializer allowlist** (`memory.py`): our state models are registered with `JsonPlusSerializer(allowed_msgpack_modules=[...])`, so loading is explicit and doesn't log "unregistered type" warnings.

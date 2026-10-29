@@ -3,14 +3,14 @@
 from datetime import date
 from typing import Literal, Self
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, model_validator
 
 MAX_TRIP_DAYS = 30
 
 Currency = Literal["USD", "EUR", "GBP", "PKR", "AED", "SAR", "INR", "TRY", "JPY"]
 
-# What the agent needs before it can plan; each one it asks about when unknown.
-QuestionField = Literal["destination", "dates", "travelers", "budget"]
+# What the agent must know before it can plan; it always asks about each one that's unknown.
+RequiredField = Literal["destination", "dates", "travelers", "budget"]
 
 
 # ---- The trip: worked out by the intake step, checked here ----
@@ -23,12 +23,15 @@ class TripRequest(BaseModel):
     travelers: int = Field(ge=1, le=20)
     budget: float = Field(gt=0, description="Total budget for the whole group")
     currency: Currency = "USD"
-    preferences: str = Field(default="", max_length=500)  # interests, pace, requests from the chat
+    transport: str = Field(default="", max_length=300)  # how the group gets there and around, from where
+    preferences: str = Field(default="", max_length=500)  # interests, pace, needs, requests from the chat
     budget_is_estimate: bool = False  # True when the agent assumed the minimum budget
 
     @model_validator(mode="after")
-    def check_dates(self) -> Self:
-        if self.start_date < date.today():
+    def check_dates(self, info: ValidationInfo) -> Self:
+        # The user's date when the caller passes it (context={"today": ...}), else the server's.
+        today = (info.context or {}).get("today") or date.today()
+        if self.start_date < today:
             raise ValueError("Start date can't be in the past")
         if self.end_date < self.start_date:
             raise ValueError("End date must be on or after the start date")
@@ -61,10 +64,11 @@ class TripDetails(BaseModel):
 class ChatRequest(BaseModel):
     thread_id: str = Field(min_length=1, max_length=100)  # one per conversation
     message: str = Field(default="", max_length=2000)
-    answers: dict[QuestionField, str] | None = None  # answers to the agent's questions
+    answers: dict[str, str] | None = None  # answers to the agent's questions, by Question.field
     retry: bool = False  # re-run the step that failed
     details: TripDetails = Field(default_factory=TripDetails)
     currency: Currency = "PKR"  # the app-wide currency setting
+    today: date | None = None  # the user's local date, for "tomorrow" and past-date checks
 
     @model_validator(mode="after")
     def check_action(self) -> Self:
@@ -76,8 +80,8 @@ class ChatRequest(BaseModel):
 # ---- What the LLMs must return (structured output). Descriptions are part of the prompt. ----
 
 
-class Question(BaseModel):
-    field: QuestionField
+class RequiredQuestion(BaseModel):
+    field: RequiredField
     text: str = Field(description="One short, friendly question in your own words")
 
 
@@ -89,6 +93,10 @@ class Intake(BaseModel):
     start_date: str = Field(description='First day, YYYY-MM-DD. "" if not known yet')
     end_date: str = Field(description='Last day, YYYY-MM-DD. "" if not known yet')
     travelers: int = Field(description="Total people traveling, including the user. 0 if not known yet")
+    transport: str = Field(
+        description='How the group gets there and gets around, and from where, e.g. "driving from Lahore '
+        'in their own car" or "flying from Karachi". "" if not known yet'
+    )
     budget: float = Field(
         description="Total budget for the whole group, in the trip currency. 0 if not known yet"
     )
@@ -96,14 +104,18 @@ class Intake(BaseModel):
         description="True when budget is your estimate of the minimum this trip needs"
     )
     preferences: str = Field(
-        description='Interests, pace and requests such as "make it cheaper", in one or two sentences. "" if none'
+        description='Interests, pace, needs (food, kids, accessibility) and requests such as "make it cheaper", '
+        'in one or two sentences. "" if none'
     )
     action: Literal["plan", "reply"] = Field(
         description='"plan" if the latest message asks for a plan or changes the trip; "reply" if it only needs an answer'
     )
     reply: str = Field(description='Your answer when action is "reply", otherwise ""')
-    questions: list[Question] = Field(
+    questions: list[RequiredQuestion] = Field(
         description="One question for each of destination, dates, travelers and budget that is still unknown"
+    )
+    extra_questions: list[str] = Field(
+        description="Your own questions about what would change the plan and you can't tell yet. [] if none"
     )
 
 
@@ -181,6 +193,13 @@ class TripPlan(BaseModel):
     trip: TripRequest
     itinerary: Itinerary
     budget: BudgetBreakdown
+
+
+class Question(BaseModel):
+    """A question in the chat. field is a RequiredField, or extra-1, extra-2… for the agent's own questions."""
+
+    field: str
+    text: str
 
 
 class ChatMessage(BaseModel):

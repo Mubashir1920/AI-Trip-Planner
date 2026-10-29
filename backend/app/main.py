@@ -1,6 +1,7 @@
 import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import date
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,7 +10,7 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.types import Command
 
 from app.config import get_settings
-from app.graph import PlannerError, build_graph, new_id
+from app.agent import PlannerError, build_graph, new_id
 from app.llm import providers_configured
 from app.memory import open_checkpointer
 from app.schemas import ChatMessage, ChatRequest, ChatThread
@@ -64,6 +65,12 @@ def to_chat_message(message: AnyMessage) -> ChatMessage:
     )
 
 
+def user_today(today: date | None) -> date:
+    """The user's date (their time zone), unless it's missing or more than a day off the server's."""
+    server = date.today()
+    return today if today and abs((today - server).days) <= 1 else server
+
+
 @app.post("/api/chat")
 def chat(req: ChatRequest) -> StreamingResponse:
     """Runs one turn of the conversation and streams what happens.
@@ -72,7 +79,8 @@ def chat(req: ChatRequest) -> StreamingResponse:
     questions and the graph is paused for answers), error, done.
     """
     graph = app.state.graph
-    config = {"configurable": {"thread_id": req.thread_id}}
+    # thread_id picks the saved conversation; today is read by the intake step.
+    config = {"configurable": {"thread_id": req.thread_id, "today": user_today(req.today).isoformat()}}
     if req.answers is not None:
         run_input = Command(resume=req.answers)  # resume the paused ask step
     elif req.retry:

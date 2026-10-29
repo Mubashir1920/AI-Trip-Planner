@@ -14,7 +14,8 @@ export type TripRequest = {
   travelers: number;
   budget: number;
   currency: Currency;
-  preferences: string; // interests, pace, requests from the chat
+  transport: string; // how the group gets there and around, from where
+  preferences: string; // interests, pace, needs, requests from the chat
   budget_is_estimate: boolean; // true when the agent assumed the minimum budget
 };
 
@@ -64,12 +65,14 @@ export type TripPlan = {
 
 // ---- API: chat ----
 
-/** What the agent needs before it can plan; it asks about each one that's unknown. */
-export type QuestionField = "destination" | "dates" | "travelers" | "budget";
+/**
+ * A question from the agent. field is what must be known before planning ("destination", "dates",
+ * "travelers", "budget"), or "extra-1", "extra-2"… for the agent's own questions.
+ */
+export type Question = { field: string; text: string };
 
-export type Question = { field: QuestionField; text: string };
-
-export type Answers = Partial<Record<QuestionField, string>>;
+/** Answers by Question.field. */
+export type Answers = Partial<Record<string, string>>;
 
 /** Values the user set in the Trip details panel. All optional; whatever is set is fixed. */
 export type TripDetails = {
