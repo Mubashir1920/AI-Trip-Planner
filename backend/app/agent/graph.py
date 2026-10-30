@@ -2,16 +2,17 @@
 
     intake ─┬─ questions → ask (pause) → intake
             ├─ just a reply → END
-            ├─ new plan → overview → check_outline (pause) ─┬─ change → overview
-            │                                                └─ approved → days ─┐
-            ├─ change some days → redo_days ───────────────────────────────────────┤
-            └─ cheaper / new budget ───────────────────────────────────────────────┴→ budget (↺ rebalance) → reply
+            ├─ new plan → research → overview → check_outline (pause) ─┬─ change → overview
+            │                                                           └─ approved → days ─┐
+            ├─ change some days → redo_days ──────────────────────────────────────────────────┤
+            └─ cheaper / new budget ──────────────────────────────────────────────────────────┴→ budget (↺ rebalance) → reply
 
 intake reads the conversation and works out the trip. It asks about every required value that is
-missing or invalid, about a journey that leaves no time at the destination, and the model can add
-a few questions of its own (how they travel, where from, who's going). ask pauses the graph
-(interrupt) until the user answers, and intake runs again.
-A new plan gets an outline (Gemini) the user approves or changes before the slow days step (Groq).
+missing or invalid, about a journey that leaves no time at the destination (its travel time looked
+up on the web), and the model can add a few questions of its own (how they travel, where from,
+who's going). ask pauses the graph (interrupt) until the user answers, and intake runs again.
+A new plan is researched on the web (Tavily; optional), then gets an outline (Gemini) the user
+approves or changes before the slow days step (Groq). Prices from research link to their source.
 A change to an existing plan redoes only what it needs. budget adds the plan up in Python; a plan
 outside its spending range goes to rebalance (Gemini) and back, at most twice. reply posts it.
 
@@ -34,30 +35,40 @@ from app.agent.prompts import (
     DAYS_PROMPT,
     FALLBACK_QUESTIONS,
     INTAKE_PROMPT,
+    JOURNEY_PROMPT,
     OVERVIEW_PROMPT,
     REBALANCE_CHANGES,
     REBALANCE_PROMPT,
     REDO_DAYS_PROMPT,
+    RESEARCH_PROMPT,
     describe,
+    describe_research,
+    describe_results,
 )
 from app.agent.state import TripState
 from app.budget import calculate_budget
 from app.schemas import (
+    Accommodation,
     BudgetBreakdown,
     Change,
     CheckedField,
     Currency,
+    DayPlan,
     DayPlans,
     Intake,
     Itinerary,
+    JourneyTime,
+    PlanItem,
     Question,
     RebalancedPlan,
+    Research,
     TripDetails,
     TripOutline,
     TripOverview,
     TripPlan,
     TripRequest,
 )
+from app.tools import tavily
 
 # ---- Intake: what does the user want, and what's still missing? ----
 #
@@ -75,8 +86,13 @@ RECENT_MESSAGES = 20
 MAX_EXTRA_QUESTIONS = 3
 EXTRA = "extra"  # their fields are extra-1, extra-2, ...; Python's checks use CheckedField names
 
-# A day has about this many hours for travelling or seeing places.
+# A day has about this many hours for travelling or seeing places. A trip that leaves less than
+# MIN_HOURS_THERE at the destination gets the journey question. Looked-up times are off by a few
+# hours either way, so only clear cases are asked about (a 2-day Murree weekend isn't one).
 HOURS_PER_DAY = 12
+MIN_HOURS_THERE = 6
+# A looked-up journey longer than this is a misreading, e.g. a "7-day road trip" taken as travel time.
+MAX_JOURNEY_HOURS = 48
 
 # TripRequest validation errors, by the question that fixes them. Model-level errors are about dates.
 FIELD_OF_ERROR: dict[str, CheckedField] = {
@@ -195,8 +211,42 @@ def choose_budget(
 
 
 def leaves_no_time(trip: TripRequest) -> bool:
-    """True when getting there and back leaves less than a day at the destination."""
-    return trip.days * HOURS_PER_DAY - 2 * trip.journey_hours < HOURS_PER_DAY
+    """True when getting there and back leaves almost no time at the destination."""
+    return trip.days * HOURS_PER_DAY - 2 * trip.journey_hours < MIN_HOURS_THERE
+
+
+def travel_mode(transport: str) -> str:
+    text = transport.lower()
+    if any(word in text for word in ("fly", "flight", "plane")):
+        return "by air"
+    return "by train" if "train" in text else "by road"
+
+
+def look_up_journey(origin: str, destination: str, transport: str, state: TripState) -> tuple[str, JourneyTime | None]:
+    """The real travel time from the web, for a route like "lahore to skardu by road", once per route.
+    None without Tavily, before the route is known, or when the lookup fails or names no source:
+    then the model's own estimate is used."""
+    if not (origin and destination and tavily.configured()):
+        return "", None
+    route = f"{origin} to {destination} {travel_mode(transport)}".lower()
+    if state.get("journey_route") == route:
+        return route, state.get("journey")
+    try:
+        mode = travel_mode(transport)
+        how_long = "flight time" if mode == "by air" else "train journey time" if mode == "by train" else "driving time"
+        results = tavily.search(f"{origin} to {destination} {mode} {how_long} hours")
+        found = ask_llm(
+            JourneyTime,
+            [SystemMessage(JOURNEY_PROMPT.format(route=route)), HumanMessage(describe_results(results))],
+            "The travel time lookup failed.",
+            primary="groq",
+            fallback="gemini",
+        )
+    except Exception:
+        return route, None
+    if not 0 < found.hours <= MAX_JOURNEY_HOURS or found.source_url not in {r.url for r in results}:
+        return route, None
+    return route, found
 
 
 def check_trip(
@@ -206,9 +256,11 @@ def check_trip(
     today: date,
     asked: set[str],
     previous: TripRequest | None,
+    journey: JourneyTime | None,
 ) -> tuple[TripRequest | None, dict[CheckedField, str]]:
-    """The trip as the model read it, with the user's Trip details winning.
-    Returns the checked trip, or the problems: field -> reason ("" when the value is just missing)."""
+    """The trip as the model read it, with the user's Trip details winning, and the travel time
+    from the web when it was looked up. Returns the checked trip, or the problems:
+    field -> reason ("" when the value is just missing)."""
     destination = details.destination.strip() or intake.destination.strip()
     start = details.start_date or parse_date(intake.start_date)
     end = details.end_date or parse_date(intake.end_date)
@@ -234,8 +286,10 @@ def check_trip(
                 "travelers": travelers,
                 "budget": budget,
                 "currency": currency,
+                "origin": intake.origin.strip()[:100],
                 "transport": intake.transport[:300],
-                "journey_hours": max(intake.journey_hours, 0),
+                "journey_hours": journey.hours if journey else max(intake.journey_hours, 0),
+                "journey_source": journey.source_url if journey else "",
                 "preferences": intake.preferences[:500],
                 "budget_is_estimate": estimated,
                 "spend_less": intake.spend_less,
@@ -253,9 +307,12 @@ def check_trip(
     # user has decided, and planning gives the journey its own days.
     seen = previous is not None and previous.destination.lower() == trip.destination.lower() and previous.days == trip.days
     if leaves_no_time(trip) and not ("journey" in asked or seen):
-        # The hours are the model's estimate until live research (Phase 7), so they aren't quoted.
         days = f"{trip.days} day{'s' if trip.days > 1 else ''}"
-        return None, {"journey": f"{trip.destination} is a long way to travel, so {days} would leave almost no time there"}
+        if trip.journey_source:  # looked up on the web, so the hours can be quoted
+            reason = f"Getting from {trip.origin} to {trip.destination} takes about {trip.journey_hours:.0f} hours each way"
+        else:  # the model's guess: too rough to quote
+            reason = f"{trip.destination} is a long way to travel"
+        return None, {"journey": f"{reason}, so {days} would leave almost no time there"}
     return trip, {}
 
 
@@ -297,7 +354,7 @@ def questions_to_ask(
 
 def same_trip(a: TripRequest | None, b: TripRequest, ignore: tuple[str, ...] = ()) -> bool:
     # These are the model's reading of the chat, redone each turn, so only the hard values count.
-    readings = {"transport", "journey_hours", "preferences", "spend_less", *ignore}
+    readings = {"origin", "transport", "journey_hours", "journey_source", "preferences", "spend_less", *ignore}
     return a is not None and a.model_dump(exclude=readings) == b.model_dump(exclude=readings)
 
 
@@ -344,7 +401,10 @@ def intake_node(state: TripState, config: RunnableConfig) -> TripState:
     asked = asked_since_last_plan(state["messages"])
 
     intake = read_request(state, details, currency, today)
-    trip, problems = check_trip(intake, details, currency, today, asked, state.get("trip"))
+    destination = details.destination.strip() or intake.destination.strip()
+    route, journey = look_up_journey(intake.origin.strip(), destination, intake.transport, state)
+    looked_up = {"journey_route": route, "journey": journey} if journey else {}  # saved for later turns
+    trip, problems = check_trip(intake, details, currency, today, asked, state.get("trip"), journey)
     # The model's own questions: only on the way to a plan, and one round per trip.
     extras_allowed = intake.action == "plan" and not any(field.startswith(EXTRA) for field in asked)
     questions = questions_to_ask(problems, intake, currency, extras_allowed)
@@ -355,11 +415,11 @@ def intake_node(state: TripState, config: RunnableConfig) -> TripState:
             id=new_id(),
             additional_kwargs={"questions": [q.model_dump() for q in questions]},
         )
-        return {"messages": [message]}
+        return {"messages": [message], **looked_up}
 
     # Nothing to re-plan (a thank-you, a question about the plan): just answer.
     if intake.action == "reply" and intake.reply.strip() and "budget" in state and same_trip(state.get("trip"), trip):
-        return {"messages": [AIMessage(intake.reply, id=new_id())]}
+        return {"messages": [AIMessage(intake.reply, id=new_id())], **looked_up}
 
     change = change_of(intake, trip, state)
     # With other changes it's a new plan that must also cost less. The model often reads such a
@@ -373,16 +433,17 @@ def intake_node(state: TripState, config: RunnableConfig) -> TripState:
         "spend_range": spend_range(trip, change, asked_cheaper, state.get("budget")),
         "rebalances": 0,
         "outline_change": "",
+        **looked_up,
     }
 
 
-def after_intake(state: TripState) -> Literal["ask", "overview", "redo_days", "budget", "__end__"]:
+def after_intake(state: TripState) -> Literal["ask", "research", "redo_days", "budget", "__end__"]:
     last = state["messages"][-1]
     if isinstance(last, AIMessage):
         return "ask" if last.additional_kwargs.get("questions") else END
-    # A new plan starts with the outline; a change to some days redoes only those; "cheaper" or a
-    # new budget goes straight to the budget check, which rebalances the plan as it is.
-    return {"new": "overview", "days": "redo_days"}.get(state["change"], "budget")
+    # A new plan is researched, then outlined; a change to some days redoes only those; "cheaper"
+    # or a new budget goes straight to the budget check, which rebalances the plan as it is.
+    return {"new": "research", "days": "redo_days"}.get(state["change"], "budget")
 
 
 def ask_node(state: TripState) -> TripState:
@@ -394,13 +455,82 @@ def ask_node(state: TripState) -> TripState:
     return {"messages": [HumanMessage("\n".join(lines), id=new_id(), additional_kwargs={"answers": answers})]}
 
 
+# ---- Research: what the web says about the trip ----
+
+
+def research_queries(trip: TripRequest) -> list[tuple[str, bool]]:
+    """(query, recent only) for each search."""
+    place, year = trip.destination, trip.start_date.year
+    queries = [
+        (f"{place} best areas to stay hotel guesthouse price per night {year}", False),
+        (f"{place} top things to do entry fee ticket price {year}", False),
+        (f"{place} food prices meal cost restaurants", False),
+        (f"{place} local transport taxi fare", False),
+    ]
+    if trip.transport and travel_mode(trip.transport) == "by road":
+        queries.append((f"{trip.origin} to {place} road conditions".strip(), True))
+        if any(word in trip.transport.lower() for word in ("car", "driv")):
+            queries.append((f"current petrol price per litre {trip.currency}", False))
+    return queries
+
+
+def research_node(state: TripState) -> TripState:
+    """Places to stay, sights, food and transport prices, and for road trips fuel and road
+    conditions, each with its link. Optional: without Tavily, or when it finds nothing or fails,
+    planning goes on from the models' own knowledge, and the plan shows its prices as estimates."""
+    trip = state["trip"]
+    key = f"{trip.destination}|{trip.origin}|{travel_mode(trip.transport)}|{trip.start_date:%Y-%m}".lower()
+    if state.get("research_for") == key:
+        return {}  # this trip was researched already (e.g. "we are 4 now")
+    nothing = {"research": Research(findings=[]), "research_for": ""}
+    if not tavily.configured():
+        return nothing
+
+    announce("research")
+    results = tavily.search_all(research_queries(trip))
+    if not results:
+        return nothing
+    try:
+        research = ask_llm(
+            Research,
+            [
+                SystemMessage(RESEARCH_PROMPT.format(currency=trip.currency)),
+                HumanMessage(f"{describe(trip)}\n\nSearch results:\n\n{describe_results(results)}"),
+            ],
+            "The research step failed.",
+            primary="gemini",
+            fallback="groq",
+        )
+    except PlannerError:
+        return nothing
+    urls = {r.url for r in results}
+    findings = [f for f in research.findings if f.source_url in urls]  # drop made-up links
+    return {"research": Research(findings=findings), "research_for": key}
+
+
+def research_links(state: TripState) -> set[str]:
+    research = state.get("research")
+    return {f.source_url for f in research.findings} if research else set()
+
+
+def checked_source[T: (Accommodation, PlanItem)](piece: T, links: set[str]) -> T:
+    """Keeps a piece's source link only if it's one of the research links: models make links up."""
+    if not piece.source_url or piece.source_url in links:
+        return piece
+    return piece.model_copy(update={"source_url": ""})
+
+
+def checked_days(days: list[DayPlan], links: set[str]) -> list[DayPlan]:
+    return [day.model_copy(update={"items": [checked_source(i, links) for i in day.items]}) for day in days]
+
+
 # ---- Planning ----
 
 
 def overview_node(state: TripState) -> TripState:
     announce("overview")
     trip = state["trip"]
-    request = describe(trip, state.get("budget"))
+    request = describe(trip, state.get("budget")) + describe_research(state.get("research"))
     if state.get("outline_change"):
         request += (
             f"\n\nThe traveler saw this outline:\n{state['overview'].model_dump_json()}\n"
@@ -416,6 +546,8 @@ def overview_node(state: TripState) -> TripState:
         primary="gemini",
         fallback="groq",
     )
+    stay = checked_source(overview.accommodation, research_links(state))
+    overview = overview.model_copy(update={"accommodation": stay})
     outline = TripOutline(trip=trip, overview=overview)
     message = AIMessage(
         f"Here's the outline for your {trip.days}-day trip to {trip.destination}. "
@@ -455,6 +587,7 @@ def days_node(state: TripState) -> TripState:
         SystemMessage(DAYS_PROMPT.format(currency=trip.currency, days=trip.days, spend=spend)),
         HumanMessage(
             f"{describe(trip, state.get('budget'))}\nStaying in: {overview.accommodation.area}\n\nDays:\n{themes}"
+            + describe_research(state.get("research"))
         ),
     ]
 
@@ -470,7 +603,7 @@ def days_node(state: TripState) -> TripState:
             fallback=fallback,
         )
         if len(result.days) >= trip.days:
-            return {"days": result.days[: trip.days]}  # drop any extra days
+            return {"days": checked_days(result.days[: trip.days], research_links(state))}  # drop extra days
         messages += [
             AIMessage(result.model_dump_json()),
             HumanMessage(
@@ -490,6 +623,7 @@ def redo_days_node(state: TripState) -> TripState:
         HumanMessage(
             f"{describe(trip)}\nStaying in: {overview.accommodation.area}\n\n"
             f"The plan:\n{DayPlans(days=state['days']).model_dump_json()}\n\nThe traveler asks: {request}"
+            + describe_research(state.get("research"))
         ),
     ]
     result = ask_llm(
@@ -499,7 +633,7 @@ def redo_days_node(state: TripState) -> TripState:
         primary="groq",
         fallback="gemini",
     )
-    redone = {day.day: day for day in result.days if day.day in numbers}
+    redone = {day.day: day for day in checked_days(result.days, research_links(state)) if day.day in numbers}
     if len(redone) < len(numbers):
         raise PlannerError("The AI planner couldn't change those days. Try again.")
     return {"days": [redone.get(day.day, day) for day in state["days"]]}
@@ -567,7 +701,7 @@ def rebalance_node(state: TripState) -> TripState:
         HumanMessage(
             f"{describe(trip)}\n\nCosts now: stay {budget.accommodation:g}, food {budget.food:g}, "
             f"activities {budget.activities:g}, transport {budget.transport:g}.\n\n"
-            f"The plan:\n{current.model_dump_json()}"
+            f"The plan:\n{current.model_dump_json()}" + describe_research(state.get("research"))
         ),
     ]
     passes = state.get("rebalances", 0) + 1
@@ -585,13 +719,14 @@ def rebalance_node(state: TripState) -> TripState:
         )
     except PlannerError:
         return {"rebalances": passes}
-    days = result.days[: trip.days]
-    new_total = calculate_budget(trip, result.accommodation, days).total
+    links = research_links(state)
+    stay, days = checked_source(result.accommodation, links), checked_days(result.days[: trip.days], links)
+    new_total = calculate_budget(trip, stay, days).total
     if len(days) < trip.days or plan_fit(new_total, high) >= plan_fit(budget.total, high):
         return {"rebalances": passes}
     return {
         "rebalances": passes,
-        "overview": overview.model_copy(update={"accommodation": result.accommodation}),
+        "overview": overview.model_copy(update={"accommodation": stay}),
         "days": days,
     }
 
@@ -633,6 +768,7 @@ def build_graph(checkpointer):
 
     graph.add_node("intake", intake_node)
     graph.add_node("ask", ask_node)
+    graph.add_node("research", research_node)
     graph.add_node("overview", overview_node)
     graph.add_node("check_outline", check_outline_node)
     graph.add_node("days", days_node)
@@ -644,6 +780,7 @@ def build_graph(checkpointer):
     graph.add_edge(START, "intake")
     graph.add_conditional_edges("intake", after_intake)
     graph.add_edge("ask", "intake")
+    graph.add_edge("research", "overview")
     graph.add_edge("overview", "check_outline")
     graph.add_conditional_edges("check_outline", after_outline)
     graph.add_edge("days", "budget")

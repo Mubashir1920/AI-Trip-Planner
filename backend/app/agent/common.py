@@ -21,6 +21,7 @@ def new_id() -> str:
 # Steps shown in the activity panel while the graph runs.
 STEP_LABELS = {
     "intake": "Reading your message",
+    "research": "Looking up places and prices",
     "overview": "Outlining your trip",
     "days": "Planning each day",
     "budget": "Adding up the budget",

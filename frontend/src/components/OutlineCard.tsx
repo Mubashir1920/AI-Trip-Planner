@@ -2,6 +2,7 @@
 
 import { useId, useState } from "react";
 import { motion } from "motion/react";
+import SourceLink from "@/components/SourceLink";
 import { money, shortDate } from "@/lib/format";
 import type { TripOutline } from "@/lib/types";
 
@@ -40,7 +41,8 @@ export default function OutlineCard({
           <h4 className="font-semibold">Where to stay</h4>
           <p className="mt-1">{overview.accommodation.area}</p>
           <p className="mt-1 text-sm text-muted">
-            About {money(overview.accommodation.nightly_cost, trip.currency)} a night for the group
+            About {money(overview.accommodation.nightly_cost, trip.currency)} a night for the group ·{" "}
+            <SourceLink url={overview.accommodation.source_url} />
           </p>
         </div>
         <div>

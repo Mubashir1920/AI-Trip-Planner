@@ -11,12 +11,13 @@ Last updated: 2026-10-30. Read this with [plan.md](plan.md) (build phases) and [
 | 5 follow-ups: user's local date + calendar in intake, last 20 messages only, kept budget estimate, `ask_llm()` errors | Done (committed) |
 | Agent code structure: `backend/app/agent/` package (graph.py with all nodes; state, prompts, common helpers apart), no behavior change | Done (committed) |
 | Agent's own questions: intake split into read → check → ask; the model adds up to 3 questions (one round per trip) about how they travel, from where, special needs; `transport` on the trip; road/train journey and fuel in the budget | Done (committed in ea080d3) |
-| 6.1 Rebalance loop: `budget` → `rebalance` (Gemini) → `budget` when outside `spend_range`, max 2 passes; Python keeps a pass only if it fits better | Done (not committed) |
-| Journey check: `journey_hours`, Python asks once when the journey leaves < 1 day there; travel days in the outline; intake keeps last planned values (date drift fix); estimate never replaces the user's budget | Done (not committed) |
-| 6.2 Outline check: `check_outline` pause + `OutlineCard` (plan the days / type a change → overview again) | Done (not committed) |
-| 6.3 Partial re-plan: `change` / `days_to_change` from intake, checked by `change_of()`; `redo_days` node; cheaper/budget go straight to budget + rebalance; cheaper caps at 85% of the current plan | Done (not committed) |
-| 7. Tavily (should also research `journey_hours` and prices) | **Next** |
-| 7. Tavily · 8. Flights and hotels · 9. Pinecone reviews · 10. PDF | Not started |
+| 6.1 Rebalance loop: `budget` → `rebalance` (Gemini) → `budget` when outside `spend_range`, max 2 passes; Python keeps a pass only if it fits better | Done (committed) |
+| Journey check: `journey_hours`, Python asks once when the journey leaves < half a day there (Phase 7: looked up on the web); travel days in the outline; intake keeps last planned values (date drift fix); estimate never replaces the user's budget | Done (committed) |
+| 6.2 Outline check: `check_outline` pause + `OutlineCard` (plan the days / type a change → overview again) | Done (committed) |
+| 6.3 Partial re-plan: `change` / `days_to_change` from intake, checked by `change_of()`; `redo_days` node; cheaper/budget go straight to budget + rebalance; cheaper caps at 85% of the current plan | Done (committed) |
+| 7. Web research (Tavily): journey time lookup in intake; `research` node (stay, sights, food, transport, fuel, road conditions); `source_url` on stay and items, shown as links; works without a key | Done (not committed) |
+| 8. Flights and hotels | **Next** |
+| 9. Pinecone reviews · 10. PDF | Not started |
 
 The user makes all commits themselves. Never commit.
 
@@ -53,7 +54,7 @@ agent/:    START → intake ─┬─ missing/invalid, journey too long, own que
 
 - `TripState`: `messages` (add_messages), `details` (panel), `currency`, `trip` (TripRequest), `overview`, `days`, `budget`.
 - Questions live in `AIMessage.additional_kwargs["questions"]`, answers in `HumanMessage.additional_kwargs["answers"]`, plans in `AIMessage.additional_kwargs["plan"]`; `to_chat_message()` in `main.py` turns them into `ChatMessage` for the UI. The intake prompt sees only a plain-text transcript, so these extras never reach the LLM.
-- Resume after questions: `Command(resume=answers)`. "Try again" after an error: `graph.stream(None)` re-runs the failed step from the checkpoint.
+- Resume after questions: `Command(resume=answers)`. "Try again" after an error sends the same turn with `retry: true`; `turn_input()` in `main.py` re-runs only the failed step (`graph.stream(None)`) when the turn was saved, and sends the turn again when it wasn't (e.g. Supabase unreachable; `stream(None)` on a thread with nothing saved raised `EmptyInputError`).
 - Budget totals are computed in `budget.py`, never by the LLM. Budget covers stay, food, activities and local transport, plus the journey there and back by road or train (fuel for their own car, or tickets) as transport items on the first and last day; **not flights**.
 
 ## Decisions and the reasons behind them
@@ -95,15 +96,18 @@ agent/:    START → intake ─┬─ missing/invalid, journey too long, own que
 
 - **Plans underspend** (often 50–75% of the budget) before rebalancing; Build 6.1 brings them to 80–100%. If both passes fail, the plan goes out as it is.
 - One test run listed ~111,600 of transport for a flying trip (likely a flight item); the base rules now say never to list flights. Not seen again.
-- **`journey_hours` is the model's guess** (it said 10–12 h for Lahore → Skardu; real is ~20+). The check still caught 2 days, but a borderline trip can slip through, and the outline may put a 20-hour drive in one day. Phase 7 should research it. Prompt tuning (km/h figures) was tried and made it worse; removed on purpose.
+- **Journey times from the web are noisy:** Lahore → Skardu 18 h was stable, but Murree came back at 6.9 and 8.7 h (really ~5). So the journey question only fires when less than half a day (6 h) would be left there, not a full day. Without a sourced result, the model's guess is used and the hours aren't quoted.
+- **Sourced ≠ exact:** a source can back a place (a restaurant list) more than its price, and items are priced for the group from per-unit prices. The UI says "None are live quotes".
+- Research adds ~5–10 s and 5–7 Tavily searches per new plan (1 for the journey, 4–6 for research).
 - **Per-person budgets don't follow the traveler count:** "20k each" for 5 → 100k stayed 100k after "we are 4". The prompt rule isn't followed; a code fix would be an Intake `budget_per_person` flag that Python multiplies.
 - Every full re-plan shows the outline again (by design: only partial changes skip it).
 - The outline card and partial re-plans were tested through the API and in Python, not clicked through in the browser yet.
 - Two test conversations from the browser runs (Japan, Lahore) remain in Supabase; harmless.
 - No tests in the repo yet.
 
-## Suggested next step: Phase 7 (Tavily research)
+## Suggested next step: Phase 8 (flights and hotels)
 
-- A research step after intake (before overview) with a thin Tavily client in `tools/`. First targets: `journey_hours` (real travel time), prices for stay, food and fuel, and road conditions in season (e.g. Babusar Pass closes in winter).
-- Click through 6.2 and 6.3 in the browser first: outline card, "change the outline", "swap day 2", "make it cheaper".
+- Click through Phases 6–7 in the browser first: outline card, "change the outline", "swap day 2", "make it cheaper", source links in the plan.
+- `research` should become one parallel branch next to `hotels` and `flights` (fan out after intake, join at overview). `TripRequest.origin` is already there for flights.
+- Consider showing the hotel/flight choice inside the outline card instead of another pause.
 - Flight and hotel providers for Phase 8: Amadeus self-service closed on 2026-07-17 and Booking.com is partner-only; choose among Duffel / SerpApi (flights) and LiteAPI / SerpApi (hotels).

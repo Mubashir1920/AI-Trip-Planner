@@ -11,12 +11,20 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from app.config import get_settings
-from app.schemas import BudgetBreakdown, DayPlan, TripDetails, TripOverview, TripRequest
+from app.schemas import (
+    BudgetBreakdown,
+    DayPlan,
+    JourneyTime,
+    Research,
+    TripDetails,
+    TripOverview,
+    TripRequest,
+)
 
 # Checkpoints are saved with msgpack. Naming the app's own state models allows exactly these
 # (plus LangGraph's built-in safe types, like messages and dates) to be loaded back.
 SERDE = JsonPlusSerializer(
-    allowed_msgpack_modules=[TripDetails, TripRequest, TripOverview, DayPlan, BudgetBreakdown]
+    allowed_msgpack_modules=[TripDetails, TripRequest, TripOverview, DayPlan, BudgetBreakdown, JourneyTime, Research]
 )
 
 

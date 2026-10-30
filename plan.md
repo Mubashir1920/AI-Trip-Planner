@@ -110,20 +110,22 @@ Rules for later phases:
 
 ## Phase 7 — Live web research (Tavily)
 
-### Build 7.1: Research step
+### Build 7.1: Research step (done)
 
-- Looks up areas to stay with price ranges, attractions with entry fees, and local transport costs, keeping the source links.
-- Code: `tools/tavily.py` (client) and a `research` node in `graph.py`; runs after intake, before overview.
+- `research` node, after intake and before overview (new plans only; the same trip isn't researched twice). 4–6 Tavily searches in parallel: areas to stay with prices, sights with entry fees, food prices, local transport; for road trips also road conditions (past month only, since they go stale) and the petrol price. Gemini turns the results into up to 15 findings (topic, name, what the source says, link); findings whose link isn't a search result are dropped.
+- **Journey time** (intake, before the journey check): one search for "Lahore to Skardu by road driving time", read by Groq, once per route. Used only with a source and at most 48 hours (a "7-day road trip" was once read as 144 hours). The journey question quotes the hours only when they're sourced. Lahore → Skardu came out at 18 hours in 5 of 5 runs after the prompt was tuned (the model had guessed 10).
+- Code: `tools/tavily.py` (`search()`, `search_all()`), `research_node()`, `research_queries()`, `look_up_journey()` in `graph.py`.
 
-### Build 7.2: Sources on items
+### Build 7.2: Sources on items (done)
 
-- The planning steps get the findings. Items backed by a source show a link; everything else stays labelled as an AI estimate.
+- The planning steps (overview, days, redo_days, rebalance) get the findings and set `source_url` on the stay and on items whose price comes from one. Python keeps only links that are research findings.
+- The plan shows the source site next to each sourced price ("psopk.com") and "AI estimate" on the rest; the trip header shows the sourced journey time; the budget footnote says which is which.
 
-### Build 7.3: Works without it
+### Build 7.3: Works without it (done)
 
-- With no key, or if Tavily fails, the plan is still made and says which details are estimates.
+- No key: no research step, the plan is made as before, every price says "AI estimate", and the footer says web research is off. Tavily failing: the research step finds nothing and planning goes on. Both tested.
 
-**Outcome:** Real places and recent prices with links, kept apart from AI guesses.
+**Outcome:** Real places and recent prices with links, kept apart from AI guesses. Skardu test: 13 findings, the stay and 7 of 21 items sourced (fuel from the PSO price page, sights from trip.com and TripAdvisor).
 
 ## Phase 8 — Real flights and hotels
 

@@ -6,7 +6,17 @@ from typing import Annotated, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
-from app.schemas import BudgetBreakdown, Change, Currency, DayPlan, TripDetails, TripOverview, TripRequest
+from app.schemas import (
+    BudgetBreakdown,
+    Change,
+    Currency,
+    DayPlan,
+    JourneyTime,
+    Research,
+    TripDetails,
+    TripOverview,
+    TripRequest,
+)
 
 
 class TripState(TypedDict, total=False):
@@ -22,3 +32,7 @@ class TripState(TypedDict, total=False):
     days_to_change: list[int]  # set by intake when change is "days"
     spend_range: tuple[float, float]  # set by intake: what the plan may cost, lowest to highest
     outline_change: str  # set by check_outline: what the user wants changed in the outline ("" = approved)
+    journey: JourneyTime  # set by intake: the travel time looked up on the web, for journey_route
+    journey_route: str  # e.g. "Lahore to Skardu by road"; a new route gets a new lookup
+    research: Research  # set by research: what the web says about the trip, with links
+    research_for: str  # which trip the research is for; the same trip isn't researched again

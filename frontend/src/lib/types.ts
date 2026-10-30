@@ -14,8 +14,10 @@ export type TripRequest = {
   travelers: number;
   budget: number;
   currency: Currency;
+  origin: string; // where the group starts from; "" when unknown
   transport: string; // how the group gets there and around, from where
   journey_hours: number; // one way, door to door; 0 when unknown
+  journey_source: string; // the web page journey_hours comes from; "" when it's an AI estimate
   preferences: string; // interests, pace, needs, requests from the chat
   budget_is_estimate: boolean; // true when the agent assumed the minimum budget
   spend_less: boolean; // true when the user asked to spend less: the budget is only a ceiling
@@ -27,6 +29,7 @@ export type PlanItem = {
   title: string;
   description: string;
   estimated_cost: number; // whole group, trip currency
+  source_url: string; // the web page the price comes from; "" when it's an AI estimate
 };
 
 export type DayPlan = {
@@ -39,6 +42,7 @@ export type Accommodation = {
   area: string;
   suggestion: string;
   nightly_cost: number; // whole group, trip currency
+  source_url: string; // the web page the price comes from; "" when it's an AI estimate
 };
 
 export type DayTheme = { day: number; title: string };
@@ -105,7 +109,7 @@ export type ChatRequest = {
   thread_id: string; // one per conversation
   message?: string;
   answers?: Answers; // answers to the agent's questions
-  retry?: boolean; // re-run the step that failed
+  retry?: boolean; // re-run the step that failed (sent with the turn, in case it wasn't saved)
   details: TripDetails;
   currency: Currency; // the app-wide currency setting
   today?: string; // the user's local date (YYYY-MM-DD)
@@ -143,6 +147,7 @@ export type ChatEvent =
 export type Health = {
   status: string;
   llm_providers: Record<string, boolean>; // provider name -> API key configured
+  web_research: boolean; // Tavily key configured: plans use web prices with links
   memory: "postgres" | "in-memory"; // where conversations are saved
 };
 

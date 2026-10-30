@@ -1,6 +1,7 @@
-"""Every prompt the agent sends, plus describe(): the trip as prompt text."""
+"""Every prompt the agent sends, plus describe() and describe_research(): the trip and what the
+web says about it, as prompt text."""
 
-from app.schemas import BudgetBreakdown, CheckedField, TripRequest
+from app.schemas import BudgetBreakdown, CheckedField, Research, TripRequest, WebResult
 
 # ---- Intake ----
 
@@ -28,7 +29,8 @@ message changes. Don't work out vague dates ("end of November") again.
   length and group, and set budget_is_estimate to true. Keep an estimate made earlier unless the user gives an amount.
   Set spend_less to true when the user asks to spend less than the budget allows ("make it cheaper", "keep it
   cheap"). A plain budget amount means they're happy to spend about that much.
-- Transport: how the group gets there and gets around, and where they start from. Work out what's clear instead
+- origin is the city or town they start from. Transport: how the group gets there and gets around, and where
+  they start from. Work out what's clear instead
   of asking. Their currency ({currency}) hints at where they live. A trip to another country or across a long
   distance means flying, then taxis and public transport there; "4 friends in one car" means driving their own car.
   journey_hours is the time from where they start to the destination, one way, door to door: the realistic
@@ -64,6 +66,22 @@ FALLBACK_QUESTIONS: dict[CheckedField, str] = {
     "journey": "Could you add a few days, or get there a faster way?",  # after a reason with the hours
 }
 
+# ---- Research (web search results → facts with sources) ----
+
+JOURNEY_PROMPT = """From the web search results, how long does the journey {route} itself take, one way?
+Use only results about travelling that way: for a trip by road, ignore flight times and air distances.
+A whole trip's length ("a 7-day road trip") is not the journey time. Calculators leave out stops and slow
+roads, so when a result says how long the drive or ride actually took, prefer it. hours is 0 if the results
+don't say. source_url is the URL of the result you used."""
+
+RESEARCH_PROMPT = """You turn web search results into short findings for planning a trip. Amounts are in
+{currency}; convert other currencies at a rough current rate.
+Each finding: its topic, the place or thing it's about, what the source says (a price with what it covers,
+e.g. "PKR 8,000-12,000 a night for a double room", or a fact such as "Babusar Pass is closed in winter"),
+and the URL of the result it comes from.
+Use only what the results say: never invent a price or a URL. Skip results that are vague or about another
+place. At most 15 findings, the most useful for planning first."""
+
 # ---- Planning ----
 
 BASE_RULES = """You are a practical, budget-conscious travel planner.
@@ -71,7 +89,9 @@ BASE_RULES = """You are a practical, budget-conscious travel planner.
 - The budget covers accommodation, food, activities and local transport, plus the journey there and back
   when the group goes by road or train. It does NOT cover flights, so never list a flight as an item.
 - Follow the traveler's preferences and requests when given.
-- Prefer real, well-known places and neighbourhoods. Keep text short."""
+- Prefer real, well-known places and neighbourhoods. Keep text short.
+- When research from the web is given, prefer its places and prices. If a price comes from a finding, set
+  source_url to that finding's link; otherwise source_url is "" and the price is your estimate."""
 
 OVERVIEW_PROMPT = BASE_RULES + """
 Create the trip overview: a short summary, where to stay (with a realistic nightly cost),
@@ -133,3 +153,14 @@ def describe(trip: TripRequest, previous: BudgetBreakdown | None = None) -> str:
             "If the traveler asks for a cheaper or pricier trip, aim clearly below or above it."
         )
     return "\n".join(lines)
+
+
+def describe_research(research: Research | None) -> str:
+    if not research or not research.findings:
+        return ""
+    lines = [f"- {f.topic}: {f.name}: {f.detail} (source: {f.source_url})" for f in research.findings]
+    return "\n\nResearch from the web:\n" + "\n".join(lines)
+
+
+def describe_results(results: list[WebResult]) -> str:
+    return "\n\n".join(f"URL: {r.url}\nTitle: {r.title}\n{r.content}" for r in results)

@@ -6,7 +6,7 @@ import type { HealthStatus } from "@/lib/types";
 
 const label = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
-/** Small footer line showing whether the API and its LLM providers are ready. */
+/** Small footer line showing whether the API, its LLM providers and web research are ready. */
 export default function BackendStatus() {
   const [state, setState] = useState<HealthStatus>({ kind: "loading" });
 
@@ -29,6 +29,7 @@ export default function BackendStatus() {
     text = missing.length
       ? `Planner online, but missing an API key for ${missing.join(" and ")}.`
       : `Planner online with ${ready.join(" and ")}.`;
+    text += state.health.web_research ? " Web research is on." : " Web research is off: prices are AI estimates.";
   }
 
   return (

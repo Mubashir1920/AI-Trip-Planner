@@ -14,6 +14,7 @@ from app.agent import PlannerError, build_graph, new_id
 from app.llm import providers_configured
 from app.memory import open_checkpointer
 from app.schemas import ChatMessage, ChatRequest, ChatThread
+from app.tools import tavily
 
 settings = get_settings()
 logger = logging.getLogger("uvicorn.error")
@@ -44,6 +45,7 @@ def health():
     return {
         "status": "ok",
         "llm_providers": providers_configured(),
+        "web_research": tavily.configured(),
         "memory": "postgres" if settings.database_url else "in-memory",
     }
 
@@ -72,6 +74,22 @@ def user_today(today: date | None) -> date:
     return today if today and abs((today - server).days) <= 1 else server
 
 
+def turn_input(req: ChatRequest, graph, config: dict):
+    """What the graph runs for this turn. "Try again" re-runs only the step that failed when the turn
+    was saved; when nothing of it was (the database was unreachable), the turn is sent again."""
+    if req.retry:
+        saved = graph.get_state(config)
+        if saved.next and not saved.interrupts:
+            return None  # re-run from the step that failed
+    if req.answers is not None:
+        return Command(resume=req.answers)  # resume the paused step
+    return {
+        "messages": [HumanMessage(req.message.strip(), id=new_id())],
+        "details": req.details,
+        "currency": req.currency,
+    }
+
+
 @app.post("/api/chat")
 def chat(req: ChatRequest) -> StreamingResponse:
     """Runs one turn of the conversation and streams what happens.
@@ -82,19 +100,10 @@ def chat(req: ChatRequest) -> StreamingResponse:
     graph = app.state.graph
     # thread_id picks the saved conversation; today is read by the intake step.
     config = {"configurable": {"thread_id": req.thread_id, "today": user_today(req.today).isoformat()}}
-    if req.answers is not None:
-        run_input = Command(resume=req.answers)  # resume the paused ask step
-    elif req.retry:
-        run_input = None  # re-run from the step that failed
-    else:
-        run_input = {
-            "messages": [HumanMessage(req.message.strip(), id=new_id())],
-            "details": req.details,
-            "currency": req.currency,
-        }
 
     def events():
         try:
+            run_input = turn_input(req, graph, config)
             for mode, chunk in graph.stream(run_input, config, stream_mode=["custom", "updates"]):
                 if mode == "custom":
                     yield sse("step", chunk)

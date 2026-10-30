@@ -29,8 +29,10 @@ class TripRequest(BaseModel):
     travelers: int = Field(ge=1, le=20)
     budget: float = Field(gt=0, description="Total budget for the whole group")
     currency: Currency = "USD"
+    origin: str = Field(default="", max_length=100)  # where the group starts from; "" when unknown
     transport: str = Field(default="", max_length=300)  # how the group gets there and around, from where
     journey_hours: float = 0  # one way, door to door; 0 when unknown
+    journey_source: str = ""  # the web page journey_hours comes from; "" when it's the model's estimate
     preferences: str = Field(default="", max_length=500)  # interests, pace, needs, requests from the chat
     budget_is_estimate: bool = False  # True when the agent assumed the minimum budget
     spend_less: bool = False  # True when the user asked to spend less: the budget is only a ceiling
@@ -73,7 +75,7 @@ class ChatRequest(BaseModel):
     thread_id: str = Field(min_length=1, max_length=100)  # one per conversation
     message: str = Field(default="", max_length=2000)
     answers: dict[str, str] | None = None  # answers to the agent's questions, by Question.field
-    retry: bool = False  # re-run the step that failed
+    retry: bool = False  # re-run the step that failed (sent with the turn, in case it wasn't saved)
     details: TripDetails = Field(default_factory=TripDetails)
     currency: Currency = "PKR"  # the app-wide currency setting
     today: date | None = None  # the user's local date, for "tomorrow" and past-date checks
@@ -101,6 +103,7 @@ class Intake(BaseModel):
     start_date: str = Field(description='First day, YYYY-MM-DD. "" if not known yet')
     end_date: str = Field(description='Last day, YYYY-MM-DD. "" if not known yet')
     travelers: int = Field(description="Total people traveling, including the user. 0 if not known yet")
+    origin: str = Field(description='The city or town they start from, e.g. "Lahore". "" if not known yet')
     transport: str = Field(
         description='How the group gets there and gets around, and from where, e.g. "driving from Lahore '
         'in their own car" or "flying from Karachi". "" if not known yet'
@@ -135,12 +138,40 @@ class Intake(BaseModel):
     )
 
 
+class JourneyTime(BaseModel):
+    """Output of the journey lookup: how long getting there takes, from web search results."""
+
+    hours: float = Field(description="One way, door to door, as the results give it. 0 if they don't say")
+    source_url: str = Field(description='The URL of the result the hours come from. "" if none')
+
+
+class Finding(BaseModel):
+    topic: Literal["stay", "sights", "food", "transport", "fuel", "road"]
+    name: str = Field(description='The place or thing, e.g. "Shangrila Resort" or "Petrol"')
+    detail: str = Field(
+        description='What the source says, with what a price covers, e.g. "PKR 8,000-12,000 a night for a '
+        'double room" or "Babusar Pass is closed from November to May"'
+    )
+    source_url: str = Field(description="The URL of the search result it comes from")
+
+
+class Research(BaseModel):
+    """Output of the research node: what the web says about the trip, with sources."""
+
+    findings: list[Finding]
+
+
+# Plan pieces backed by research link to it (source_url). The "" default keeps plans saved before
+# Phase 7 loadable.
+
+
 class Accommodation(BaseModel):
     area: str = Field(description="Neighbourhood to stay in")
     suggestion: str = Field(description="Type of place and why this area suits the trip")
     nightly_cost: float = Field(
         ge=0, description="Estimated cost per night for the WHOLE group, in the trip currency"
     )
+    source_url: str = Field(default="", description='The research link this price comes from; "" if it is your estimate')
 
 
 class DayTheme(BaseModel):
@@ -165,6 +196,7 @@ class PlanItem(BaseModel):
     estimated_cost: float = Field(
         ge=0, description="Estimated cost for the WHOLE group, in the trip currency. 0 if free."
     )
+    source_url: str = Field(default="", description='The research link this price comes from; "" if it is your estimate')
 
 
 class DayPlan(BaseModel):
@@ -184,6 +216,15 @@ class RebalancedPlan(BaseModel):
 
     accommodation: Accommodation
     days: list[DayPlan]
+
+
+# ---- From the web search tool (tools/tavily.py) ----
+
+
+class WebResult(BaseModel):
+    title: str
+    url: str
+    content: str  # the page's relevant text, trimmed
 
 
 # ---- Assembled in Python from the nodes' outputs ----

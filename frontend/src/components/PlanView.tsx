@@ -1,3 +1,4 @@
+import SourceLink from "@/components/SourceLink";
 import type { BudgetBreakdown, DayPlan, PlanItem, TripPlan } from "@/lib/types";
 import { money, shortDate } from "@/lib/format";
 
@@ -13,6 +14,9 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
   const { trip, itinerary, budget } = plan;
   const days = itinerary.days.length;
   const cur = trip.currency;
+  const sourced =
+    Boolean(itinerary.accommodation.source_url) ||
+    itinerary.days.some((day) => day.items.some((item) => item.source_url));
 
   return (
     <div className="flex flex-col gap-6">
@@ -22,18 +26,31 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
           {shortDate(trip.start_date)} to {shortDate(trip.end_date)}, {days} day{days === 1 ? "" : "s"},{" "}
           {trip.travelers} traveler{trip.travelers === 1 ? "" : "s"}
         </p>
+        {trip.journey_source && (
+          <p className="mt-1 text-sm text-muted">
+            About {Math.round(trip.journey_hours)} hours each way from {trip.origin} ·{" "}
+            <SourceLink url={trip.journey_source} />
+          </p>
+        )}
         <p className="mt-4 max-w-prose text-pretty">{itinerary.summary}</p>
       </section>
 
       <div className="grid gap-6 md:grid-cols-2">
-        <BudgetSummary budget={budget} limit={trip.budget} estimated={trip.budget_is_estimate} currency={cur} />
+        <BudgetSummary
+          budget={budget}
+          limit={trip.budget}
+          estimated={trip.budget_is_estimate}
+          sourced={sourced}
+          currency={cur}
+        />
 
         <section className="rounded-3xl bg-surface p-6 sm:p-8">
           <h3 className="font-wide text-lg font-semibold">Where to stay</h3>
           <p className="mt-3 text-xl font-semibold">{itinerary.accommodation.area}</p>
           <p className="mt-1 text-muted">{itinerary.accommodation.suggestion}</p>
           <p className="mt-4 text-sm text-muted">
-            About {money(itinerary.accommodation.nightly_cost, cur)} a night for the group (estimate)
+            About {money(itinerary.accommodation.nightly_cost, cur)} a night for the group ·{" "}
+            <SourceLink url={itinerary.accommodation.source_url} />
           </p>
         </section>
       </div>
@@ -60,11 +77,13 @@ function BudgetSummary({
   budget,
   limit,
   estimated,
+  sourced,
   currency,
 }: {
   budget: BudgetBreakdown;
   limit: number;
   estimated: boolean; // the agent assumed the minimum budget because the user didn't give one
+  sourced: boolean; // some prices come from web research
   currency: string;
 }) {
   const rows = [
@@ -104,7 +123,11 @@ function BudgetSummary({
           </div>
         ))}
       </dl>
-      <p className="mt-4 text-xs text-muted">All prices are AI estimates, not live quotes.</p>
+      <p className="mt-4 text-xs text-muted">
+        {sourced
+          ? "Prices with a link come from web research; the rest are AI estimates. None are live quotes."
+          : "All prices are AI estimates, not live quotes."}
+      </p>
     </section>
   );
 }
@@ -130,7 +153,9 @@ function DayCard({ day, date, currency }: { day: DayPlan; date: string; currency
                     <div>
                       <p className="font-medium">{item.title}</p>
                       <p className="text-sm text-muted">{item.description}</p>
-                      <p className="mt-0.5 text-xs text-muted">{CATEGORY_LABEL[item.category]}</p>
+                      <p className="mt-0.5 text-xs text-muted">
+                        {CATEGORY_LABEL[item.category]} · <SourceLink url={item.source_url} />
+                      </p>
                     </div>
                     <p className="shrink-0 tabular-nums">
                       {item.estimated_cost > 0 ? money(item.estimated_cost, currency) : "Free"}

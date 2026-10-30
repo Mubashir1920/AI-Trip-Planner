@@ -19,6 +19,9 @@ uv run fastapi dev app/main.py --port 8010
 creates LangGraph's checkpoint tables there. Without it, conversations are kept in memory and
 lost whenever the server restarts.
 
+`TAVILY_API_KEY` (optional) turns on web research: real travel times, places and prices with
+source links. Without it, plans are made the same way and every price is an AI estimate.
+
 If `fastapi` is reported as "program not found", its launcher was removed from
 `.venv/Scripts` — run `uv sync --reinstall-package fastapi`, or start the same
 server directly with `uv run uvicorn app.main:app --reload --port 8010`.
@@ -44,19 +47,23 @@ backend/
     config.py   # settings from backend/.env (models, keys, DATABASE_URL)
     memory.py   # checkpointer: Supabase Postgres, or memory without DATABASE_URL
     llm.py      # get_llm(provider), structured_llm(schema, primary, fallback)
-    agent/      # the chat agent (LangGraph): intake -> (ask, pauses for answers) -> overview -> check_outline (pauses)
-                #   -> days -> budget (-> rebalance, up to 2x) -> reply; changes go to redo_days or straight to budget
-      graph.py    # every node (intake, ask, overview, check_outline, days, redo_days, budget, rebalance, reply) + build_graph()
+    agent/      # the chat agent (LangGraph): intake -> (ask, pauses for answers) -> research -> overview -> check_outline
+                #   (pauses) -> days -> budget (-> rebalance, up to 2x) -> reply; changes go to redo_days or straight to budget
+      graph.py    # every node (intake, ask, research, overview, check_outline, days, redo_days, budget, rebalance,
+                  #   reply) + build_graph()
       state.py    # TripState: what the graph remembers per conversation
       common.py   # announce(), ask_llm() (model call + fallback), PlannerError, new_id()
-      prompts.py  # every prompt, plus describe() (the trip as prompt text)
+      prompts.py  # every prompt, plus describe() / describe_research() (the trip and its findings as prompt text)
+    tools/      # thin clients for external services
+      tavily.py   # web search (optional): search(), search_all() in parallel
     budget.py   # budget totals, calculated in Python from the estimates
     schemas.py  # TripRequest, TripDetails, ChatRequest, LLM outputs, TripPlan, ChatMessage
 frontend/
   src/
     app/          # page + layout (top bar: CurrencySelect, ThemeToggle)
     components/   # Chat (runs the conversation) -> ChatInput, Message, QuestionCard, OutlineCard,
-                  #   AgentActivity, PlanView, TripDetailsPanel (optional fixed values)
+                  #   AgentActivity, PlanView, SourceLink (price source or "AI estimate"),
+                  #   TripDetailsPanel (optional fixed values)
                   # CurrencySelect (app-wide currency), ThemeToggle, Spinner, BackendStatus,
                   #   FadeIn, MotionProvider
     lib/types.ts    # every shared type (mirrors schemas.py) + UI state types

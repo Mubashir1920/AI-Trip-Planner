@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     # API keys — passed explicitly to the chat models in llm.py.
     groq_api_key: str = ""
     google_api_key: str = ""
+    # Web research (Tavily). Optional: without it, plans use the models' own estimates.
+    tavily_api_key: str = ""
 
     # Supabase Postgres connection string; conversations are saved there. Empty = kept in memory.
     database_url: str = ""

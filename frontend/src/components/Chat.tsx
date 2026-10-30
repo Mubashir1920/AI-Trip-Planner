@@ -97,8 +97,8 @@ export default function Chat() {
             setStatus((s) => (s.kind === "working" ? { kind: "working", steps: [...s.steps, step] } : s));
           } else if (event.type === "message") setMessages((m) => [...m, event.message]);
           else if (event.type === "waiting") setWaiting(true);
-          // The graph saved its progress, so "Try again" re-runs only the step that failed.
-          else if (event.type === "error") failed = { kind: "failed", message: event.message, retry: { retry: true } };
+          // "Try again" re-runs only the step that failed, or the whole turn if the backend couldn't save it.
+          else if (event.type === "error") failed = { kind: "failed", message: event.message, retry: { ...turn, retry: true } };
         },
       );
     } catch (err) {
