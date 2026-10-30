@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from "motion/react";
 import AgentActivity from "@/components/AgentActivity";
 import ChatInput from "@/components/ChatInput";
 import Message from "@/components/Message";
+import OutlineCard from "@/components/OutlineCard";
 import QuestionCard from "@/components/QuestionCard";
 import TripDetailsPanel from "@/components/TripDetailsPanel";
 import { ApiError, loadChat, streamChat } from "@/lib/api";
@@ -41,7 +42,7 @@ function savedThreadId(): string {
 
 /** A message the browser shows straight away, before the server has it. */
 function localMessage(fields: Pick<ChatMessage, "text"> & Partial<ChatMessage>): ChatMessage {
-  return { id: crypto.randomUUID(), role: "user", questions: [], answers: null, plan: null, ...fields };
+  return { id: crypto.randomUUID(), role: "user", questions: [], answers: null, outline: null, plan: null, ...fields };
 }
 
 /** The conversation with the agent: messages, questions, live progress, and the input. */
@@ -113,6 +114,10 @@ export default function Chat() {
   const answer = (answers: Answers) =>
     run({ answers }, localMessage({ text: Object.values(answers).join("\n"), answers }));
 
+  // "" plans the days from the outline; any text asks for that change to it.
+  const reviewOutline = (change: string) =>
+    run({ answers: { outline: change } }, localMessage({ text: change || "Plan the days.", answers: { outline: change } }));
+
   function newTrip() {
     setThreadId(newThreadId());
     setMessages([]);
@@ -125,7 +130,9 @@ export default function Chat() {
   const placeholder = restoring
     ? "Loading your conversation…"
     : waiting
-      ? "Answer the questions above first"
+      ? messages.at(-1)?.outline
+        ? "Check the outline above first"
+        : "Answer the questions above first"
       : messages.length === 0
         ? "I want to go to…"
         : "Reply, or ask for changes";
@@ -135,9 +142,19 @@ export default function Chat() {
       {messages.length > 0 && (
         <div ref={list} className="flex flex-col gap-6">
           {messages.map((m, i) => {
-            if (m.answers) return null; // shown inside the question card before it
+            if (m.answers) return null; // shown inside the question or outline card before it
+            const pending = waiting && i === messages.length - 1 && status.kind !== "working";
+            if (m.outline) {
+              return (
+                <OutlineCard
+                  key={m.id}
+                  outline={m.outline}
+                  decision={messages[i + 1]?.answers?.outline ?? null}
+                  onSubmit={pending ? reviewOutline : undefined}
+                />
+              );
+            }
             if (m.questions.length > 0) {
-              const pending = waiting && i === messages.length - 1 && status.kind !== "working";
               return (
                 <QuestionCard
                   key={m.id}

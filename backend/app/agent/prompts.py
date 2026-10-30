@@ -1,6 +1,6 @@
 """Every prompt the agent sends, plus describe(): the trip as prompt text."""
 
-from app.schemas import BudgetBreakdown, RequiredField, TripRequest
+from app.schemas import BudgetBreakdown, CheckedField, TripRequest
 
 # ---- Intake ----
 
@@ -10,6 +10,8 @@ Calendar (copy dates from here instead of counting days yourself):
 {calendar}
 
 Read the conversation and work out the trip so far. For each value, use the latest thing the user said.
+When there's a trip as last planned, copy its values exactly, dates included, except the ones the latest
+message changes. Don't work out vague dates ("end of November") again.
 - Amounts are in {currency}. If the user gives an amount in another currency, convert it to {currency} at a rough current rate.
 - Work out dates from the calendar. If the user names a period but no day ("next week", "next month",
   "early December"), start on its first day: Monday for a week, Saturday for a weekend, the 1st for a month
@@ -19,13 +21,23 @@ Read the conversation and work out the trip so far. For each value, use the late
   (or given an end date); then ask how many days, and when if that's unknown too.
 - Count travelers including the user ("me and my wife" is 2).
 - The budget is the total for the whole group: stay, food, activities and local transport, plus the journey there
-  and back when it's by road or train. Not flights.
+  and back when it's by road or train. Not flights. An amount per person ("20k each") is multiplied by the
+  travelers, and changes when they do.
   If the user wants the cheapest possible trip, or the agent already asked for the budget and the answer gave no
   usable amount (blank, "not sure", "cheap"), set the budget to the minimum realistic total for this destination,
   length and group, and set budget_is_estimate to true. Keep an estimate made earlier unless the user gives an amount.
+  Set spend_less to true when the user asks to spend less than the budget allows ("make it cheaper", "keep it
+  cheap"). A plain budget amount means they're happy to spend about that much.
 - Transport: how the group gets there and gets around, and where they start from. Work out what's clear instead
   of asking. Their currency ({currency}) hints at where they live. A trip to another country or across a long
   distance means flying, then taxis and public transport there; "4 friends in one car" means driving their own car.
+  journey_hours is the time from where they start to the destination, one way, door to door: the realistic
+  driving time by road, or for a flight, getting to the airport, flying and getting to the hotel. 0 while you
+  don't know where they start.
+- change, when there's a trip as last planned: "days" if the latest message only asks to change some days
+  ("swap day 2", "make the last day relaxed"), with their numbers in days_to_change; "cheaper" if it asks to
+  spend less than the current plan, alone or with other changes; "budget" if it only gives a new budget amount;
+  "new" for anything else (a new destination, dates or travelers). Always "new" when nothing has been planned yet.
 
 Questions:
 - questions: one for each of destination, dates, travelers and budget that is still unknown. Write each yourself,
@@ -43,12 +55,13 @@ Questions:
   - "Murree, 4 friends in one car": transport "driving their own car"; ask only which city they're driving from.
   - "Hunza for 3": ask how they're getting there and from which city.{fixed}"""
 
-# Used when the model leaves out a question for something that's missing.
-FALLBACK_QUESTIONS: dict[RequiredField, str] = {
+# Used when the model leaves out a question for something that failed its check.
+FALLBACK_QUESTIONS: dict[CheckedField, str] = {
     "destination": "Where would you like to go?",
     "dates": "When are you going, and for how many days?",
     "travelers": "How many people are traveling, including you?",
     "budget": "What's your total budget in {currency}? If you're not sure, I'll plan for the minimum the trip needs.",
+    "journey": "Could you add a few days, or get there a faster way?",  # after a reason with the hours
 }
 
 # ---- Planning ----
@@ -56,13 +69,16 @@ FALLBACK_QUESTIONS: dict[RequiredField, str] = {
 BASE_RULES = """You are a practical, budget-conscious travel planner.
 - All costs are estimates for the WHOLE group, in {currency}.
 - The budget covers accommodation, food, activities and local transport, plus the journey there and back
-  when the group goes by road or train. It does NOT cover flights.
+  when the group goes by road or train. It does NOT cover flights, so never list a flight as an item.
 - Follow the traveler's preferences and requests when given.
 - Prefer real, well-known places and neighbourhoods. Keep text short."""
 
 OVERVIEW_PROMPT = BASE_RULES + """
 Create the trip overview: a short summary, where to stay (with a realistic nightly cost),
 one theme per day for exactly {days} days, and money-saving tips.
+Travel takes real time, about 12 hours of it a day at most. When the journey takes more than about 6 hours each
+way, the first day(s) are for getting there and the last for getting home, with themes that say so
+(e.g. "Drive Lahore to Chilas"); only the days in between are for seeing the place.
 Leave roughly two thirds of the budget for food, activities and transport."""
 
 DAYS_PROMPT = BASE_RULES + """
@@ -71,9 +87,31 @@ numbers and themes given.
 Each day: 2-4 activities matching the theme, the day's meals (breakfast, lunch, dinner)
 as food items, and local transport where needed.
 Match transport to how the group travels: with their own car, plan fuel and parking instead of taxis.
-When they go by road or train, the journey there is the first item of day 1 and the journey home the last
-item of the last day, priced for the whole group (fuel for each car, or a ticket for each person).
+When they go by road or train, the journey there and home are transport items on the travel days in the
+themes (for a short journey, the start of day 1 and the end of the last day), priced for the whole group
+(fuel for each car, or a ticket for each person). A travel day holds only the journey, meals and short stops.
 The day-by-day items must total about {spend:g} {currency} or less (the rest pays for the stay)."""
+
+REDO_DAYS_PROMPT = BASE_RULES + """
+Change day(s) {numbers} of an already-planned trip as the traveler asks, and return only those days, with their
+day numbers. Give a changed day a new theme if it needs one. Each day: 2-4 activities, the day's meals
+(breakfast, lunch, dinner) as food items, and local transport where needed. Keep a travel day's journey.
+Keep each day's cost close to what it was, unless the traveler asks otherwise."""
+
+REBALANCE_PROMPT = BASE_RULES + """
+Adjust an already-planned trip. It costs {total:g} {currency} and should cost about {target:g} {currency}.
+{change}
+Make the smallest changes that get there: a few items or the place to stay, not everything.
+Keep the same {days} days with their day numbers and themes, and the journey there and back.
+Return where to stay and every day in full, each item priced for the whole group."""
+
+# How to close the gap, by its direction.
+REBALANCE_CHANGES = {
+    "under": "That's {gap:g} {currency} more: upgrade where it improves the trip most (a better place to stay, "
+    "nicer restaurants, more paid activities, taxis instead of buses).",
+    "over": "That's {gap:g} {currency} less: cut where it matters least (a cheaper place to stay, cheaper meals, "
+    "free activities, public transport).",
+}
 
 
 def describe(trip: TripRequest, previous: BudgetBreakdown | None = None) -> str:
@@ -84,7 +122,8 @@ def describe(trip: TripRequest, previous: BudgetBreakdown | None = None) -> str:
         f"Total budget: {trip.budget:g} {trip.currency}",
     ]
     if trip.transport:
-        lines.append(f"Getting there and around: {trip.transport}")
+        journey = f" (about {trip.journey_hours:.0f} hours each way)" if trip.journey_hours else ""
+        lines.append(f"Getting there and around: {trip.transport}{journey}")
     if trip.preferences:
         lines.append(f"Preferences: {trip.preferences}")
     if previous:

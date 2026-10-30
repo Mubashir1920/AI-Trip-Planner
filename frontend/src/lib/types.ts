@@ -15,8 +15,10 @@ export type TripRequest = {
   budget: number;
   currency: Currency;
   transport: string; // how the group gets there and around, from where
+  journey_hours: number; // one way, door to door; 0 when unknown
   preferences: string; // interests, pace, needs, requests from the chat
   budget_is_estimate: boolean; // true when the agent assumed the minimum budget
+  spend_less: boolean; // true when the user asked to spend less: the budget is only a ceiling
 };
 
 export type PlanItem = {
@@ -37,6 +39,22 @@ export type Accommodation = {
   area: string;
   suggestion: string;
   nightly_cost: number; // whole group, trip currency
+};
+
+export type DayTheme = { day: number; title: string };
+
+/** The agent's outline of the trip, before the days are planned. */
+export type TripOverview = {
+  summary: string;
+  accommodation: Accommodation;
+  day_themes: DayTheme[];
+  tips: string[];
+};
+
+/** The outline the agent asks the user to check: plan the days, or say what to change. */
+export type TripOutline = {
+  trip: TripRequest;
+  overview: TripOverview;
 };
 
 export type Itinerary = {
@@ -66,8 +84,8 @@ export type TripPlan = {
 // ---- API: chat ----
 
 /**
- * A question from the agent. field is what must be known before planning ("destination", "dates",
- * "travelers", "budget"), or "extra-1", "extra-2"… for the agent's own questions.
+ * A question from the agent. field is what the backend checks before planning ("destination",
+ * "dates", "travelers", "budget", "journey"), or "extra-1", "extra-2"… for the agent's own questions.
  */
 export type Question = { field: string; text: string };
 
@@ -99,7 +117,8 @@ export type ChatMessage = {
   role: "user" | "agent";
   text: string;
   questions: Question[]; // the agent is asking these
-  answers: Answers | null; // the user's answers to the questions before it
+  answers: Answers | null; // the user's answers to the questions (or outline) before it
+  outline: TripOutline | null; // the outline the agent asks the user to check
   plan: TripPlan | null; // the agent's plan
 };
 

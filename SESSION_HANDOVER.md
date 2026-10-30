@@ -1,6 +1,6 @@
 # Session handover — AI Trip Planner
 
-Last updated: 2026-10-29. Read this with [plan.md](plan.md) (build phases) and [README.md](README.md) (run commands, file layout).
+Last updated: 2026-10-30. Read this with [plan.md](plan.md) (build phases) and [README.md](README.md) (run commands, file layout).
 
 ## Where we are
 
@@ -8,10 +8,14 @@ Last updated: 2026-10-29. Read this with [plan.md](plan.md) (build phases) and [
 |---|---|
 | 1–4. App running, trip request, itinerary graph + budget math, plan view | Done (committed) |
 | 5. Chat-first agent: chat API saved in Supabase Postgres, intake agent, clarifying questions (HITL), chat UI, changes by chat | Done (committed in e503070) |
-| 5 follow-ups: user's local date + calendar in intake, last 20 messages only, kept budget estimate, `ask_llm()` errors | Done (not committed) |
-| Agent code structure: `backend/app/agent/` package (graph.py with all nodes; state, prompts, common helpers apart), no behavior change | Done (not committed) |
-| Agent's own questions: intake split into read → check → ask; the model adds up to 3 questions (one round per trip) about how they travel, from where, special needs; `transport` on the trip; road/train journey and fuel in the budget | Done (not committed) |
-| 6. Rebalance loop, outline check, partial re-plan | **Next** |
+| 5 follow-ups: user's local date + calendar in intake, last 20 messages only, kept budget estimate, `ask_llm()` errors | Done (committed) |
+| Agent code structure: `backend/app/agent/` package (graph.py with all nodes; state, prompts, common helpers apart), no behavior change | Done (committed) |
+| Agent's own questions: intake split into read → check → ask; the model adds up to 3 questions (one round per trip) about how they travel, from where, special needs; `transport` on the trip; road/train journey and fuel in the budget | Done (committed in ea080d3) |
+| 6.1 Rebalance loop: `budget` → `rebalance` (Gemini) → `budget` when outside `spend_range`, max 2 passes; Python keeps a pass only if it fits better | Done (not committed) |
+| Journey check: `journey_hours`, Python asks once when the journey leaves < 1 day there; travel days in the outline; intake keeps last planned values (date drift fix); estimate never replaces the user's budget | Done (not committed) |
+| 6.2 Outline check: `check_outline` pause + `OutlineCard` (plan the days / type a change → overview again) | Done (not committed) |
+| 6.3 Partial re-plan: `change` / `days_to_change` from intake, checked by `change_of()`; `redo_days` node; cheaper/budget go straight to budget + rebalance; cheaper caps at 85% of the current plan | Done (not committed) |
+| 7. Tavily (should also research `journey_hours` and prices) | **Next** |
 | 7. Tavily · 8. Flights and hotels · 9. Pinecone reviews · 10. PDF | Not started |
 
 The user makes all commits themselves. Never commit.
@@ -39,9 +43,12 @@ Chat ─ ChatInput, TripDetailsPanel                  POST /api/chat  → SSE ev
      └ lib/api.ts streamChat() ── fetch stream ──►  GET  /api/health
 Top bar: CurrencySelect, ThemeToggle
 
-agent/:    START → intake ─┬─ missing/invalid → ask (interrupt) → intake
+agent/:    START → intake ─┬─ missing/invalid, journey too long, own questions → ask (interrupt) → intake
                            ├─ "reply" (no change) → END
-                           └─ complete → overview → days → budget → reply → END
+                           ├─ new plan → overview → check_outline (interrupt) ─┬─ change → overview
+                           │                                                     └─ approved → days ─┐
+                           ├─ change some days → redo_days ─────────────────────────────────────────┤
+                           └─ cheaper / new budget ─────────────────────────────────────────────────┴→ budget (↺ rebalance ≤2) → reply → END
 ```
 
 - `TripState`: `messages` (add_messages), `details` (panel), `currency`, `trip` (TripRequest), `overview`, `days`, `budget`.
@@ -58,6 +65,8 @@ agent/:    START → intake ─┬─ missing/invalid → ask (interrupt) → in
 - **Code-level guard on the budget estimate:** an estimated minimum budget is only accepted after the agent has asked for the budget (`choose_budget()` with `asked_since_last_plan()` in `agent/graph.py`).
 - **The model's own questions (extra-1, extra-2…) are capped in Python:** at most 3, one round per trip (since the last plan), and only when intake's action is "plan". Required questions stay Python-decided. The intake prompt has PKR examples (Istanbul → flying, no questions; Murree by car → ask the city; Hunza → ask how and from where); without them Groq asked "how will you travel to Istanbul?" and catch-all "any preferences?" questions.
 - **"Make it cheaper" gets the previous plan's total** in the prompts; without it the re-plan came out pricier.
+- **Rebalance keeps a pass only if it fits better** (`plan_fit()`: within budget beats over, then closer to 90%). Without it, Istanbul went 59% → 103% → 52%. The prompt gives the exact amount to add or cut and asks for the smallest changes; after that, one pass landed at 90–93% in tests.
+- **No upward rebalance when the budget is a ceiling:** `budget_is_estimate` (the model's minimum) or `spend_less` (intake sets it for "make it cheaper"); otherwise rebalance would undo the cheaper re-plan. Over budget is always rebalanced.
 - **Unknown values are `""`/`0` in the `Intake` schema, not null**, so Groq strict JSON schema mode accepts it.
 - **Checkpoint serializer allowlist** (`memory.py`): our state models are registered with `JsonPlusSerializer(allowed_msgpack_modules=[...])`, so loading is explicit and doesn't log "unregistered type" warnings.
 - **Supabase connection:** psycopg `ConnectionPool` (1–5 connections) with `autocommit=True, prepare_threshold=0, row_factory=dict_row` (what `PostgresSaver.from_conn_string` uses). Session pooler URL.
@@ -84,12 +93,17 @@ agent/:    START → intake ─┬─ missing/invalid → ask (interrupt) → in
 
 ## Known issues / open items
 
-- **Plans underspend** (often 50–75% of the budget). Build 6.1's rebalance loop addresses it.
+- **Plans underspend** (often 50–75% of the budget) before rebalancing; Build 6.1 brings them to 80–100%. If both passes fail, the plan goes out as it is.
+- One test run listed ~111,600 of transport for a flying trip (likely a flight item); the base rules now say never to list flights. Not seen again.
+- **`journey_hours` is the model's guess** (it said 10–12 h for Lahore → Skardu; real is ~20+). The check still caught 2 days, but a borderline trip can slip through, and the outline may put a 20-hour drive in one day. Phase 7 should research it. Prompt tuning (km/h figures) was tried and made it worse; removed on purpose.
+- **Per-person budgets don't follow the traveler count:** "20k each" for 5 → 100k stayed 100k after "we are 4". The prompt rule isn't followed; a code fix would be an Intake `budget_per_person` flag that Python multiplies.
+- Every full re-plan shows the outline again (by design: only partial changes skip it).
+- The outline card and partial re-plans were tested through the API and in Python, not clicked through in the browser yet.
 - Two test conversations from the browser runs (Japan, Lahore) remain in Supabase; harmless.
 - No tests in the repo yet.
 
-## Suggested next step: Phase 6, Build 6.1 (rebalance loop)
+## Suggested next step: Phase 7 (Tavily research)
 
-- Conditional edge after `budget`: under ~80% of the budget, or over it → `rebalance` node → back to `budget`; cap with a counter in `TripState` (2 passes).
-- Add a "rebalance" step label so it shows in the activity panel.
+- A research step after intake (before overview) with a thin Tavily client in `tools/`. First targets: `journey_hours` (real travel time), prices for stay, food and fuel, and road conditions in season (e.g. Babusar Pass closes in winter).
+- Click through 6.2 and 6.3 in the browser first: outline card, "change the outline", "swap day 2", "make it cheaper".
 - Flight and hotel providers for Phase 8: Amadeus self-service closed on 2026-07-17 and Booking.com is partner-only; choose among Duffel / SerpApi (flights) and LiteAPI / SerpApi (hotels).

@@ -11,6 +11,12 @@ Currency = Literal["USD", "EUR", "GBP", "PKR", "AED", "SAR", "INR", "TRY", "JPY"
 
 # What the agent must know before it can plan; it always asks about each one that's unknown.
 RequiredField = Literal["destination", "dates", "travelers", "budget"]
+# What Python checks before planning, and asks about when the check fails: the required values,
+# and a journey that leaves time at the destination.
+CheckedField = RequiredField | Literal["journey"]
+
+# How much of an existing plan a message changes: a new plan, some days, cheaper, or a new budget.
+Change = Literal["new", "days", "cheaper", "budget"]
 
 
 # ---- The trip: worked out by the intake step, checked here ----
@@ -24,8 +30,10 @@ class TripRequest(BaseModel):
     budget: float = Field(gt=0, description="Total budget for the whole group")
     currency: Currency = "USD"
     transport: str = Field(default="", max_length=300)  # how the group gets there and around, from where
+    journey_hours: float = 0  # one way, door to door; 0 when unknown
     preferences: str = Field(default="", max_length=500)  # interests, pace, needs, requests from the chat
     budget_is_estimate: bool = False  # True when the agent assumed the minimum budget
+    spend_less: bool = False  # True when the user asked to spend less: the budget is only a ceiling
 
     @model_validator(mode="after")
     def check_dates(self, info: ValidationInfo) -> Self:
@@ -97,11 +105,17 @@ class Intake(BaseModel):
         description='How the group gets there and gets around, and from where, e.g. "driving from Lahore '
         'in their own car" or "flying from Karachi". "" if not known yet'
     )
+    journey_hours: float = Field(
+        description="Hours from where they start to the destination, one way, door to door. 0 if not known yet"
+    )
     budget: float = Field(
         description="Total budget for the whole group, in the trip currency. 0 if not known yet"
     )
     budget_is_estimate: bool = Field(
         description="True when budget is your estimate of the minimum this trip needs"
+    )
+    spend_less: bool = Field(
+        description='True when the user wants to spend less than the budget allows, e.g. "make it cheaper"'
     )
     preferences: str = Field(
         description='Interests, pace, needs (food, kids, accessibility) and requests such as "make it cheaper", '
@@ -110,6 +124,8 @@ class Intake(BaseModel):
     action: Literal["plan", "reply"] = Field(
         description='"plan" if the latest message asks for a plan or changes the trip; "reply" if it only needs an answer'
     )
+    change: Change = Field(description='How much of the planned trip the latest message changes (see the instructions)')
+    days_to_change: list[int] = Field(description='The day numbers to redo when change is "days", otherwise []')
     reply: str = Field(description='Your answer when action is "reply", otherwise ""')
     questions: list[RequiredQuestion] = Field(
         description="One question for each of destination, dates, travelers and budget that is still unknown"
@@ -163,6 +179,13 @@ class DayPlans(BaseModel):
     days: list[DayPlan]
 
 
+class RebalancedPlan(BaseModel):
+    """Output of the rebalance node: the plan with its costs moved toward the budget."""
+
+    accommodation: Accommodation
+    days: list[DayPlan]
+
+
 # ---- Assembled in Python from the nodes' outputs ----
 
 
@@ -196,10 +219,17 @@ class TripPlan(BaseModel):
 
 
 class Question(BaseModel):
-    """A question in the chat. field is a RequiredField, or extra-1, extra-2… for the agent's own questions."""
+    """A question in the chat. field is a CheckedField, or extra-1, extra-2… for the agent's own questions."""
 
     field: str
     text: str
+
+
+class TripOutline(BaseModel):
+    """The outline the user checks before the days are planned."""
+
+    trip: TripRequest
+    overview: TripOverview
 
 
 class ChatMessage(BaseModel):
@@ -209,7 +239,8 @@ class ChatMessage(BaseModel):
     role: Literal["user", "agent"]
     text: str
     questions: list[Question] = []  # the agent is asking these
-    answers: dict[str, str] | None = None  # the user's answers to the questions before it
+    answers: dict[str, str] | None = None  # the user's answers to the questions (or outline) before it
+    outline: TripOutline | None = None  # the outline the agent asks the user to check
     plan: TripPlan | None = None  # the agent's plan
 
 

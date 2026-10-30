@@ -1,10 +1,19 @@
-"""The chat graph: intake → (ask ↺ intake) → overview → days → budget → reply.
+"""The chat graph.
+
+    intake ─┬─ questions → ask (pause) → intake
+            ├─ just a reply → END
+            ├─ new plan → overview → check_outline (pause) ─┬─ change → overview
+            │                                                └─ approved → days ─┐
+            ├─ change some days → redo_days ───────────────────────────────────────┤
+            └─ cheaper / new budget ───────────────────────────────────────────────┴→ budget (↺ rebalance) → reply
 
 intake reads the conversation and works out the trip. It asks about every required value that is
-missing or invalid, and the model can add a few questions of its own (how they travel, where from,
-who's going). ask pauses the graph (interrupt) until the user answers, and intake runs again.
-Once the trip is complete, the planning steps run: overview (Gemini) → days (Groq) → budget
-(Python), and reply posts the plan into the conversation.
+missing or invalid, about a journey that leaves no time at the destination, and the model can add
+a few questions of its own (how they travel, where from, who's going). ask pauses the graph
+(interrupt) until the user answers, and intake runs again.
+A new plan gets an outline (Gemini) the user approves or changes before the slow days step (Groq).
+A change to an existing plan redoes only what it needs. budget adds the plan up in Python; a plan
+outside its spending range goes to rebalance (Gemini) and back, at most twice. reply posts it.
 
 Each LLM step uses a primary provider and falls back to the other one, so one plan's calls are
 split across both rate limits. The state is in state.py, prompts in prompts.py, shared helpers
@@ -21,17 +30,30 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from app.agent.common import PlannerError, announce, ask_llm, new_id
-from app.agent.prompts import DAYS_PROMPT, FALLBACK_QUESTIONS, INTAKE_PROMPT, OVERVIEW_PROMPT, describe
+from app.agent.prompts import (
+    DAYS_PROMPT,
+    FALLBACK_QUESTIONS,
+    INTAKE_PROMPT,
+    OVERVIEW_PROMPT,
+    REBALANCE_CHANGES,
+    REBALANCE_PROMPT,
+    REDO_DAYS_PROMPT,
+    describe,
+)
 from app.agent.state import TripState
 from app.budget import calculate_budget
 from app.schemas import (
+    BudgetBreakdown,
+    Change,
+    CheckedField,
     Currency,
     DayPlans,
     Intake,
     Itinerary,
     Question,
-    RequiredField,
+    RebalancedPlan,
     TripDetails,
+    TripOutline,
     TripOverview,
     TripPlan,
     TripRequest,
@@ -41,8 +63,9 @@ from app.schemas import (
 #
 # intake_node works in three steps:
 #   1. read_request()     the model reads the conversation                → Intake
-#   2. check_trip()       Python merges it with Trip details, validates it → TripRequest, or problems
+#   2. check_trip()       Python merges it with Trip details and checks it  → TripRequest, or problems
 #   3. questions_to_ask() one question per problem, plus the model's own questions
+#   4. change_of()        for a planned trip: how much of the plan the message changes
 # Then it asks, answers without re-planning, or hands the trip to the planning steps.
 
 # Intake reads only the latest messages, so long conversations don't grow its cost.
@@ -50,10 +73,13 @@ RECENT_MESSAGES = 20
 
 # The model's own questions get one round per trip, of at most this many questions.
 MAX_EXTRA_QUESTIONS = 3
-EXTRA = "extra"  # their fields are extra-1, extra-2, ...; the required ones are RequiredField names
+EXTRA = "extra"  # their fields are extra-1, extra-2, ...; Python's checks use CheckedField names
+
+# A day has about this many hours for travelling or seeing places.
+HOURS_PER_DAY = 12
 
 # TripRequest validation errors, by the question that fixes them. Model-level errors are about dates.
-FIELD_OF_ERROR: dict[str, RequiredField] = {
+FIELD_OF_ERROR: dict[str, CheckedField] = {
     "destination": "destination",
     "start_date": "dates",
     "end_date": "dates",
@@ -90,16 +116,18 @@ def transcript(messages: list[AnyMessage]) -> str:
 
 
 def conversation(state: TripState) -> str:
-    """The latest messages; when older ones are left out, the last planned trip stands in for them."""
+    """The latest messages, after the trip as last planned when there is one. Without it, the model
+    re-reads every value each turn and can change ones the user didn't ("end of November" moved)."""
     messages = state["messages"]
     recent = transcript(messages[-RECENT_MESSAGES:])
-    if len(messages) <= RECENT_MESSAGES or "trip" not in state:
+    if "trip" not in state:
         return recent
     trip = state["trip"]
     summary = describe(trip)
     if trip.budget_is_estimate:
         summary += "\nThe budget is your estimate of the minimum this trip needs."
-    return f"(Earlier messages left out.) The trip as last planned:\n{summary}\n\n{recent}"
+    left_out = "(Earlier messages left out.) " if len(messages) > RECENT_MESSAGES else ""
+    return f"{left_out}The trip as last planned:\n{summary}\n\nThe conversation:\n{recent}"
 
 
 def describe_details(details: TripDetails) -> str:
@@ -152,19 +180,23 @@ def choose_budget(
     """The budget to plan with, and whether it's the model's estimate of the minimum (0 = ask).
 
     The user is always asked for a budget first. The model's estimate is accepted only after that
-    (the answer gave no usable amount), or when changing a plan already built on an estimate."""
+    (the answer gave no usable amount), or when changing a plan already built on an estimate. It
+    never replaces an amount the user gave for this trip ("make it cheaper" can read as "cheapest")."""
     if details.budget:
         return details.budget, False
     if not intake.budget_is_estimate:
         return intake.budget, False
-    kept_estimate = (
-        previous is not None
-        and previous.budget_is_estimate
-        and previous.destination.lower() == destination.lower()
-    )
-    if budget_asked or kept_estimate:
+    planned_before = previous is not None and previous.destination.lower() == destination.lower()
+    if planned_before and not previous.budget_is_estimate:
+        return previous.budget, False
+    if budget_asked or planned_before:
         return intake.budget, True
     return 0, False  # not asked for this trip yet: ask before estimating
+
+
+def leaves_no_time(trip: TripRequest) -> bool:
+    """True when getting there and back leaves less than a day at the destination."""
+    return trip.days * HOURS_PER_DAY - 2 * trip.journey_hours < HOURS_PER_DAY
 
 
 def check_trip(
@@ -172,18 +204,18 @@ def check_trip(
     details: TripDetails,
     currency: Currency,
     today: date,
-    budget_asked: bool,
+    asked: set[str],
     previous: TripRequest | None,
-) -> tuple[TripRequest | None, dict[RequiredField, str]]:
+) -> tuple[TripRequest | None, dict[CheckedField, str]]:
     """The trip as the model read it, with the user's Trip details winning.
-    Returns the valid trip, or the problems: field -> reason ("" when the value is just missing)."""
+    Returns the checked trip, or the problems: field -> reason ("" when the value is just missing)."""
     destination = details.destination.strip() or intake.destination.strip()
     start = details.start_date or parse_date(intake.start_date)
     end = details.end_date or parse_date(intake.end_date)
     travelers = details.travelers or intake.travelers
-    budget, estimated = choose_budget(intake, details, destination, budget_asked, previous)
+    budget, estimated = choose_budget(intake, details, destination, "budget" in asked, previous)
 
-    known: dict[RequiredField, bool] = {
+    known: dict[CheckedField, bool] = {
         "destination": bool(destination),
         "dates": bool(start and end),
         "travelers": travelers >= 1,
@@ -203,17 +235,27 @@ def check_trip(
                 "budget": budget,
                 "currency": currency,
                 "transport": intake.transport[:300],
+                "journey_hours": max(intake.journey_hours, 0),
                 "preferences": intake.preferences[:500],
                 "budget_is_estimate": estimated,
+                "spend_less": intake.spend_less,
             },
             context={"today": today},  # "in the past" means before the user's today
         )
     except ValidationError as exc:
-        invalid: dict[RequiredField, str] = {}
+        invalid: dict[CheckedField, str] = {}
         for error in exc.errors():
             field = FIELD_OF_ERROR.get(str(error["loc"][0]) if error["loc"] else "", "dates")
             invalid[field] = error["msg"].removeprefix("Value error, ")
         return None, invalid
+
+    # Asked once. After the answer, or once a plan for this destination and length was made, the
+    # user has decided, and planning gives the journey its own days.
+    seen = previous is not None and previous.destination.lower() == trip.destination.lower() and previous.days == trip.days
+    if leaves_no_time(trip) and not ("journey" in asked or seen):
+        # The hours are the model's estimate until live research (Phase 7), so they aren't quoted.
+        days = f"{trip.days} day{'s' if trip.days > 1 else ''}"
+        return None, {"journey": f"{trip.destination} is a long way to travel, so {days} would leave almost no time there"}
     return trip, {}
 
 
@@ -233,7 +275,7 @@ def asked_since_last_plan(messages: list[AnyMessage]) -> set[str]:
 
 
 def questions_to_ask(
-    problems: dict[RequiredField, str],
+    problems: dict[CheckedField, str],
     intake: Intake,
     currency: Currency,
     extras_allowed: bool,
@@ -253,10 +295,44 @@ def questions_to_ask(
     return questions
 
 
-def same_trip(a: TripRequest | None, b: TripRequest) -> bool:
-    # Transport and preferences are rewritten by the model each turn, so only the hard values count.
-    free_text = {"transport", "preferences"}
-    return a is not None and a.model_dump(exclude=free_text) == b.model_dump(exclude=free_text)
+def same_trip(a: TripRequest | None, b: TripRequest, ignore: tuple[str, ...] = ()) -> bool:
+    # These are the model's reading of the chat, redone each turn, so only the hard values count.
+    readings = {"transport", "journey_hours", "preferences", "spend_less", *ignore}
+    return a is not None and a.model_dump(exclude=readings) == b.model_dump(exclude=readings)
+
+
+# -- Step 4: how much of an existing plan to redo --
+
+# A plan should use 80-100% of the budget; "make it cheaper" must cost at most 85% of the current plan.
+MIN_BUDGET_USE = 0.8
+CHEAPER_SHARE = 0.85
+
+
+def change_of(intake: Intake, trip: TripRequest, state: TripState) -> Change:
+    """The model's reading of the change, checked against what actually changed in the trip."""
+    previous = state.get("trip")
+    if "days" not in state:
+        return "new"
+    if intake.change == "days":
+        numbers = set(intake.days_to_change)
+        if numbers and numbers <= set(range(1, trip.days + 1)) and same_trip(previous, trip):
+            return "days"
+    if intake.change in ("cheaper", "budget") and same_trip(previous, trip, ignore=("budget",)):
+        return intake.change
+    return "new"
+
+
+def spend_range(
+    trip: TripRequest, change: Change, asked_cheaper: bool, current: BudgetBreakdown | None
+) -> tuple[float, float]:
+    """What the plan may cost, lowest to highest. A new plan or budget should use most of the budget,
+    unless the budget is only a ceiling; a request to spend less must come in clearly under the
+    current plan, even with other changes; and changing some days never upgrades the rest."""
+    high = trip.budget
+    if asked_cheaper and current:
+        high = min(high, current.total * CHEAPER_SHARE)
+    fills_budget = change in ("new", "budget") and not (trip.budget_is_estimate or trip.spend_less)
+    return (trip.budget * MIN_BUDGET_USE if fills_budget else 0.0, high)
 
 
 def intake_node(state: TripState, config: RunnableConfig) -> TripState:
@@ -268,7 +344,7 @@ def intake_node(state: TripState, config: RunnableConfig) -> TripState:
     asked = asked_since_last_plan(state["messages"])
 
     intake = read_request(state, details, currency, today)
-    trip, problems = check_trip(intake, details, currency, today, "budget" in asked, state.get("trip"))
+    trip, problems = check_trip(intake, details, currency, today, asked, state.get("trip"))
     # The model's own questions: only on the way to a plan, and one round per trip.
     extras_allowed = intake.action == "plan" and not any(field.startswith(EXTRA) for field in asked)
     questions = questions_to_ask(problems, intake, currency, extras_allowed)
@@ -284,14 +360,29 @@ def intake_node(state: TripState, config: RunnableConfig) -> TripState:
     # Nothing to re-plan (a thank-you, a question about the plan): just answer.
     if intake.action == "reply" and intake.reply.strip() and "budget" in state and same_trip(state.get("trip"), trip):
         return {"messages": [AIMessage(intake.reply, id=new_id())]}
-    return {"trip": trip}
+
+    change = change_of(intake, trip, state)
+    # With other changes it's a new plan that must also cost less. The model often reads such a
+    # message as "new", so spend_less switching on counts too.
+    previous = state.get("trip")
+    asked_cheaper = intake.change == "cheaper" or (trip.spend_less and not (previous and previous.spend_less))
+    return {
+        "trip": trip,
+        "change": change,
+        "days_to_change": sorted(set(intake.days_to_change)) if change == "days" else [],
+        "spend_range": spend_range(trip, change, asked_cheaper, state.get("budget")),
+        "rebalances": 0,
+        "outline_change": "",
+    }
 
 
-def after_intake(state: TripState) -> Literal["ask", "overview", "__end__"]:
+def after_intake(state: TripState) -> Literal["ask", "overview", "redo_days", "budget", "__end__"]:
     last = state["messages"][-1]
     if isinstance(last, AIMessage):
         return "ask" if last.additional_kwargs.get("questions") else END
-    return "overview"
+    # A new plan starts with the outline; a change to some days redoes only those; "cheaper" or a
+    # new budget goes straight to the budget check, which rebalances the plan as it is.
+    return {"new": "overview", "days": "redo_days"}.get(state["change"], "budget")
 
 
 def ask_node(state: TripState) -> TripState:
@@ -309,17 +400,43 @@ def ask_node(state: TripState) -> TripState:
 def overview_node(state: TripState) -> TripState:
     announce("overview")
     trip = state["trip"]
+    request = describe(trip, state.get("budget"))
+    if state.get("outline_change"):
+        request += (
+            f"\n\nThe traveler saw this outline:\n{state['overview'].model_dump_json()}\n"
+            f"and asked: {state['outline_change']}\nChange it as they ask, and keep the rest."
+        )
     overview = ask_llm(
         TripOverview,
         [
             SystemMessage(OVERVIEW_PROMPT.format(currency=trip.currency, days=trip.days)),
-            HumanMessage(describe(trip, state.get("budget"))),
+            HumanMessage(request),
         ],
         "The AI planner couldn't outline your trip right now. Try again.",
         primary="gemini",
         fallback="groq",
     )
-    return {"overview": overview}
+    outline = TripOutline(trip=trip, overview=overview)
+    message = AIMessage(
+        f"Here's the outline for your {trip.days}-day trip to {trip.destination}. "
+        "Plan the days, or tell me what to change.",
+        id=new_id(),
+        additional_kwargs={"outline": outline.model_dump(mode="json")},
+    )
+    return {"overview": overview, "messages": [message]}
+
+
+def check_outline_node(state: TripState) -> TripState:
+    # Like ask: the graph pauses until the user approves the outline or says what to change.
+    # The slow day-by-day step only runs on an outline the user is happy with.
+    answers: dict[str, str] = interrupt({"outline": True})
+    change = answers.get("outline", "").strip()
+    message = HumanMessage(change or "Plan the days.", id=new_id(), additional_kwargs={"answers": {"outline": change}})
+    return {"messages": [message], "outline_change": change}
+
+
+def after_outline(state: TripState) -> Literal["overview", "days"]:
+    return "overview" if state.get("outline_change") else "days"
 
 
 # If the stay takes (nearly) all of the budget, the days still get this share to plan with;
@@ -330,8 +447,9 @@ MIN_DAY_SHARE = 1 / 3
 def days_node(state: TripState) -> TripState:
     announce("days")
     trip, overview = state["trip"], state["overview"]
+    _, most = spending_limits(state)  # the budget, or less when the user asked for a cheaper plan
     stay_cost = overview.accommodation.nightly_cost * trip.nights
-    spend = max(trip.budget - stay_cost, trip.budget * MIN_DAY_SHARE)
+    spend = max(most - stay_cost, most * MIN_DAY_SHARE)
     themes = "\n".join(f"Day {t.day}: {t.title}" for t in overview.day_themes[: trip.days])
     messages: list[AnyMessage] = [
         SystemMessage(DAYS_PROMPT.format(currency=trip.currency, days=trip.days, spend=spend)),
@@ -362,10 +480,119 @@ def days_node(state: TripState) -> TripState:
     raise PlannerError("The AI planner returned an incomplete plan. Try again.")
 
 
+def redo_days_node(state: TripState) -> TripState:
+    announce("redo_days")
+    trip, overview = state["trip"], state["overview"]
+    numbers = state["days_to_change"]
+    request = state["messages"][-1].content  # the user's message that asked for the change
+    messages: list[AnyMessage] = [
+        SystemMessage(REDO_DAYS_PROMPT.format(currency=trip.currency, numbers=", ".join(map(str, numbers)))),
+        HumanMessage(
+            f"{describe(trip)}\nStaying in: {overview.accommodation.area}\n\n"
+            f"The plan:\n{DayPlans(days=state['days']).model_dump_json()}\n\nThe traveler asks: {request}"
+        ),
+    ]
+    result = ask_llm(
+        DayPlans,
+        messages,
+        "The AI planner couldn't change those days. Try again.",
+        primary="groq",
+        fallback="gemini",
+    )
+    redone = {day.day: day for day in result.days if day.day in numbers}
+    if len(redone) < len(numbers):
+        raise PlannerError("The AI planner couldn't change those days. Try again.")
+    return {"days": [redone.get(day.day, day) for day in state["days"]]}
+
+
 def budget_node(state: TripState) -> TripState:
     announce("budget")
     return {
         "budget": calculate_budget(state["trip"], state["overview"].accommodation, state["days"])
+    }
+
+
+# ---- Rebalance: move the plan's costs into its spending range ----
+
+# Rebalancing aims at 90% of the most the plan may cost, at most twice per plan.
+REBALANCE_TARGET = 0.9
+MAX_REBALANCES = 2
+
+
+def spending_limits(state: TripState) -> tuple[float, float]:
+    # Plans saved before spend_range existed may only spend up to the budget.
+    low, high = state.get("spend_range") or (0.0, state["trip"].budget)
+    return low, high
+
+
+def budget_gap(state: TripState) -> Literal["under", "over"] | None:
+    """Whether the plan costs less or more than spend_range allows; None when it's in range."""
+    low, high = spending_limits(state)
+    total = state["budget"].total
+    if total > high:
+        return "over"
+    if total < low:
+        return "under"
+    return None
+
+
+def after_budget(state: TripState) -> Literal["rebalance", "reply"]:
+    if budget_gap(state) and state.get("rebalances", 0) < MAX_REBALANCES:
+        return "rebalance"
+    return "reply"
+
+
+def plan_fit(total: float, high: float) -> tuple[bool, float]:
+    """For comparing plans, lower is better: within the limit beats over it, then closer to the target."""
+    return total > high, abs(total - high * REBALANCE_TARGET)
+
+
+def rebalance_node(state: TripState) -> TripState:
+    announce("rebalance")
+    trip, overview, budget = state["trip"], state["overview"], state["budget"]
+    _, high = spending_limits(state)
+    target = round(high * REBALANCE_TARGET)
+    change = REBALANCE_CHANGES[budget_gap(state)].format(gap=abs(target - budget.total), currency=trip.currency)
+    current = RebalancedPlan(accommodation=overview.accommodation, days=state["days"])
+    messages: list[AnyMessage] = [
+        SystemMessage(
+            REBALANCE_PROMPT.format(
+                currency=trip.currency,
+                days=trip.days,
+                total=budget.total,
+                target=target,
+                change=change,
+            )
+        ),
+        HumanMessage(
+            f"{describe(trip)}\n\nCosts now: stay {budget.accommodation:g}, food {budget.food:g}, "
+            f"activities {budget.activities:g}, transport {budget.transport:g}.\n\n"
+            f"The plan:\n{current.model_dump_json()}"
+        ),
+    ]
+    passes = state.get("rebalances", 0) + 1
+
+    # Gemini first: it rewrites all the days, and Gemini returned complete days in testing.
+    # The plan is already usable, so a failed answer, or one that misses some days or fits the
+    # budget worse (models overshoot), keeps the plan as it is.
+    try:
+        result = ask_llm(
+            RebalancedPlan,
+            messages,
+            "The AI planner couldn't rebalance your plan.",
+            primary="gemini",
+            fallback="groq",
+        )
+    except PlannerError:
+        return {"rebalances": passes}
+    days = result.days[: trip.days]
+    new_total = calculate_budget(trip, result.accommodation, days).total
+    if len(days) < trip.days or plan_fit(new_total, high) >= plan_fit(budget.total, high):
+        return {"rebalances": passes}
+    return {
+        "rebalances": passes,
+        "overview": overview.model_copy(update={"accommodation": result.accommodation}),
+        "days": days,
     }
 
 
@@ -387,6 +614,11 @@ def reply_node(state: TripState) -> TripState:
 
     people = f"{trip.travelers} {'person' if trip.travelers == 1 else 'people'}"
     text = f"Here's your {trip.days}-day plan for {trip.destination} for {people}."
+    if state.get("change") == "days":
+        numbers = state["days_to_change"]
+        text = f"I've changed day{'s' if len(numbers) > 1 else ''} {', '.join(map(str, numbers))}."
+    if state.get("change") == "cheaper" and budget_gap(state) == "over":
+        text += " I couldn't make it much cheaper without dropping the main parts of the trip."
     if trip.budget_is_estimate:
         text += f" You didn't give a budget, so I planned around the minimum this trip needs: about {money(trip.budget)}."
     elif budget.over_budget:
@@ -402,16 +634,22 @@ def build_graph(checkpointer):
     graph.add_node("intake", intake_node)
     graph.add_node("ask", ask_node)
     graph.add_node("overview", overview_node)
+    graph.add_node("check_outline", check_outline_node)
     graph.add_node("days", days_node)
+    graph.add_node("redo_days", redo_days_node)
     graph.add_node("budget", budget_node)
+    graph.add_node("rebalance", rebalance_node)
     graph.add_node("reply", reply_node)
 
     graph.add_edge(START, "intake")
     graph.add_conditional_edges("intake", after_intake)
     graph.add_edge("ask", "intake")
-    graph.add_edge("overview", "days")
+    graph.add_edge("overview", "check_outline")
+    graph.add_conditional_edges("check_outline", after_outline)
     graph.add_edge("days", "budget")
-    graph.add_edge("budget", "reply")
+    graph.add_edge("redo_days", "budget")
+    graph.add_conditional_edges("budget", after_budget)
+    graph.add_edge("rebalance", "budget")
     graph.add_edge("reply", END)
 
     return graph.compile(checkpointer=checkpointer)

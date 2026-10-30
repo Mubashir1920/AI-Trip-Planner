@@ -61,6 +61,7 @@ def to_chat_message(message: AnyMessage) -> ChatMessage:
         text=message.content if isinstance(message.content, str) else "",
         questions=extra.get("questions", []),
         answers=extra.get("answers"),
+        outline=extra.get("outline"),
         plan=extra.get("plan"),
     )
 

@@ -80,22 +80,33 @@ Rules for later phases:
 
 ## Phase 6 — Smarter planning
 
-### Build 6.1: Rebalance loop
+### Build 6.1: Rebalance loop (done)
 
 - After the budget step, a conditional edge sends plans that spend well under the budget (below about 80%) or over it to a `rebalance` step, then back to the budget step.
 - A counter stops it after 2 passes.
-- Code: `rebalance_node` and the routing function after `budget` in `graph.py`; the counter in `state.py`.
+- Rebalance (Gemini, Groq fallback) gets the plan, its costs and the exact amount to add or cut, aiming at 90% of the most the plan may cost. Python keeps the new plan only if it fits better; a failed pass keeps the plan as it is.
+- Intake sets the plan's spending range (`spend_range()`): 80–100% of the budget for a new plan or budget; up to the budget only when it's a ceiling (the model's minimum estimate, or `spend_less`); at most 85% of the current plan when the user asks to spend less (also when combined with other changes); and no upgrade after changing some days.
+- Code: `spend_range()`, `budget_gap()`, `after_budget()`, `rebalance_node()` in `graph.py`; `rebalances`, `spend_range` in `state.py`.
 
-### Build 6.2: Outline check
+### Journey check (done, between 6.1 and 6.2)
 
-- Before the slow day-by-day step, the agent shows the outline (where to stay, day themes) as a question card: "Plan the days" or "Change something".
-- Code: a pause step with `interrupt()`, like `ask`, between `overview` and `days`.
+- Intake estimates `journey_hours` (one way, door to door). Python asks once when getting there and back leaves less than a day at the destination (12 hours of travel or sightseeing a day): "Skardu is a long way to travel, so 2 days would leave almost no time there. Could you add a few days, or get there a faster way?" The hours aren't quoted: they're the model's estimate until Phase 7 researches them.
+- The overview gives a long journey its own days ("Drive Lahore to Chilas"), and the days step puts the drive on them.
+- Intake always sees the trip as last planned and copies its values unless the latest message changes them (the dates used to drift on follow-ups). The model's budget estimate never replaces an amount the user gave.
 
-### Build 6.3: Re-plan only what changed
+### Build 6.2: Outline check (done)
 
-- "Swap day 2" redoes day 2; a budget change goes to rebalance; nothing else is re-run.
+- After `overview`, `check_outline` pauses the graph (`interrupt()`, like `ask`). The chat shows an `OutlineCard`: where to stay, the nightly cost, a theme per day. "Plan the days" continues; typing a change sends it back to `overview` with the old outline and the request.
+- Only a new plan gets the outline; changes to an existing plan skip it.
 
-**Outcome:** Plans use the budget well, and changes are fast.
+### Build 6.3: Re-plan only what changed (done)
+
+- Intake reads the change (`change`, `days_to_change`), and `change_of()` checks it against what actually changed in the trip:
+  - "days" ("swap day 3") → `redo_days` redoes only those days → budget → reply ("I've changed day 3.").
+  - "cheaper" or "budget" (only the budget changes) → straight to `budget`, which rebalances the existing plan.
+  - "new" (destination, dates, travelers, or several changes) → the full plan with the outline check.
+
+**Outcome:** Plans use the budget well, long journeys are planned honestly, the user checks the outline before the slow step, and changes redo only what they need. Tested end to end on the Skardu conversation: journey question → 5 days with travel days → outline change → 93% of budget → "cheaper" 97k → 79k by rebalance only → "swap day 3" changed only day 3 → "thanks" just replied.
 
 ## Phase 7 — Live web research (Tavily)
 

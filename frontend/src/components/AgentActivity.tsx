@@ -28,7 +28,8 @@ export default function AgentActivity({ steps }: { steps: Step[] }) {
         {shown.map((step, i) => {
           const done = i < shown.length - 1;
           return (
-            <li key={step.id} className={`flex items-center gap-3 ${done ? "text-muted" : ""}`}>
+            // A step can run more than once (budget → rebalance → budget), so ids aren't unique.
+            <li key={i} className={`flex items-center gap-3 ${done ? "text-muted" : ""}`}>
               {done ? (
                 <span className="grid size-5 place-items-center rounded-full bg-ok text-xs text-surface">✓</span>
               ) : (

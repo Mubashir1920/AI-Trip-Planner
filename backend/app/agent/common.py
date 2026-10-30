@@ -24,6 +24,8 @@ STEP_LABELS = {
     "overview": "Outlining your trip",
     "days": "Planning each day",
     "budget": "Adding up the budget",
+    "rebalance": "Balancing the budget",
+    "redo_days": "Changing those days",
 }
 
 

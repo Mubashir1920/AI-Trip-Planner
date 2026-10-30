@@ -44,8 +44,9 @@ backend/
     config.py   # settings from backend/.env (models, keys, DATABASE_URL)
     memory.py   # checkpointer: Supabase Postgres, or memory without DATABASE_URL
     llm.py      # get_llm(provider), structured_llm(schema, primary, fallback)
-    agent/      # the chat agent (LangGraph): intake -> (ask, pauses for answers) -> overview -> days -> budget -> reply
-      graph.py    # every node (intake, ask, overview, days, budget, reply) + build_graph() wiring
+    agent/      # the chat agent (LangGraph): intake -> (ask, pauses for answers) -> overview -> check_outline (pauses)
+                #   -> days -> budget (-> rebalance, up to 2x) -> reply; changes go to redo_days or straight to budget
+      graph.py    # every node (intake, ask, overview, check_outline, days, redo_days, budget, rebalance, reply) + build_graph()
       state.py    # TripState: what the graph remembers per conversation
       common.py   # announce(), ask_llm() (model call + fallback), PlannerError, new_id()
       prompts.py  # every prompt, plus describe() (the trip as prompt text)
@@ -54,7 +55,7 @@ backend/
 frontend/
   src/
     app/          # page + layout (top bar: CurrencySelect, ThemeToggle)
-    components/   # Chat (runs the conversation) -> ChatInput, Message, QuestionCard,
+    components/   # Chat (runs the conversation) -> ChatInput, Message, QuestionCard, OutlineCard,
                   #   AgentActivity, PlanView, TripDetailsPanel (optional fixed values)
                   # CurrencySelect (app-wide currency), ThemeToggle, Spinner, BackendStatus,
                   #   FadeIn, MotionProvider
