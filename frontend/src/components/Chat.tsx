@@ -114,9 +114,10 @@ export default function Chat() {
   const answer = (answers: Answers) =>
     run({ answers }, localMessage({ text: Object.values(answers).join("\n"), answers }));
 
-  // "" plans the days from the outline; any text asks for that change to it.
-  const reviewOutline = (change: string) =>
-    run({ answers: { outline: change } }, localMessage({ text: change || "Plan the days.", answers: { outline: change } }));
+  // outline "" plans the days from the outline; any text asks for that change to it. hotel and
+  // flight are the picked offers.
+  const reviewOutline = (answers: Answers) =>
+    run({ answers }, localMessage({ text: answers.outline || "Plan the days.", answers }));
 
   function newTrip() {
     setThreadId(newThreadId());
@@ -149,7 +150,7 @@ export default function Chat() {
                 <OutlineCard
                   key={m.id}
                   outline={m.outline}
-                  decision={messages[i + 1]?.answers?.outline ?? null}
+                  decision={messages[i + 1]?.answers ?? null}
                   onSubmit={pending ? reviewOutline : undefined}
                 />
               );

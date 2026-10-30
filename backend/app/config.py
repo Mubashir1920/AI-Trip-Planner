@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     google_api_key: str = ""
     # Web research (Tavily). Optional: without it, plans use the models' own estimates.
     tavily_api_key: str = ""
+    # Live hotel and flight prices (SerpApi: Google Hotels, Google Flights). Optional: without it,
+    # the stay is an estimate and flights aren't shown.
+    serp_api_key: str = ""
 
     # Supabase Postgres connection string; conversations are saved there. Empty = kept in memory.
     database_url: str = ""

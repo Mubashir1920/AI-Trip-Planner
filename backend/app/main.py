@@ -10,11 +10,11 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.types import Command
 
 from app.config import get_settings
-from app.agent import PlannerError, build_graph, new_id
+from app.agent import PlannerError, build_graph, new_message_id
 from app.llm import providers_configured
 from app.memory import open_checkpointer
 from app.schemas import ChatMessage, ChatRequest, ChatThread
-from app.tools import tavily
+from app.tools import serpapi, tavily
 
 settings = get_settings()
 logger = logging.getLogger("uvicorn.error")
@@ -46,6 +46,7 @@ def health():
         "status": "ok",
         "llm_providers": providers_configured(),
         "web_research": tavily.configured(),
+        "live_prices": serpapi.configured(),
         "memory": "postgres" if settings.database_url else "in-memory",
     }
 
@@ -58,7 +59,7 @@ def sse(event: str, data: dict) -> str:
 def to_chat_message(message: AnyMessage) -> ChatMessage:
     extra = message.additional_kwargs
     return ChatMessage(
-        id=message.id or new_id(),
+        id=message.id or new_message_id(),
         role="user" if isinstance(message, HumanMessage) else "agent",
         text=message.content if isinstance(message.content, str) else "",
         questions=extra.get("questions", []),
@@ -77,15 +78,18 @@ def user_today(today: date | None) -> date:
 def turn_input(req: ChatRequest, graph, config: dict):
     """What the graph runs for this turn. "Try again" re-runs only the step that failed when the turn
     was saved; when nothing of it was (the database was unreachable), the turn is sent again."""
+    # "Try again" after a step failed with the turn saved: re-run from that step.
     if req.retry:
-        saved = graph.get_state(config)
-        if saved.next and not saved.interrupts:
-            return None  # re-run from the step that failed
+        saved_state = graph.get_state(config)
+        if saved_state.next and not saved_state.interrupts:
+            return None
+    # Answers to questions or the outline: resume the paused step with them.
     if req.answers is not None:
-        return Command(resume=req.answers)  # resume the paused step
+        return Command(resume=req.answers)
+    # A new message, with the Trip details and currency as they are now.
     return {
-        "messages": [HumanMessage(req.message.strip(), id=new_id())],
-        "details": req.details,
+        "messages": [HumanMessage(req.message.strip(), id=new_message_id())],
+        "trip_details": req.details,
         "currency": req.currency,
     }
 
@@ -98,21 +102,23 @@ def chat(req: ChatRequest) -> StreamingResponse:
     questions and the graph is paused for answers), error, done.
     """
     graph = app.state.graph
-    # thread_id picks the saved conversation; today is read by the intake step.
+    # thread_id picks the saved conversation; today is read by understand_request.
     config = {"configurable": {"thread_id": req.thread_id, "today": user_today(req.today).isoformat()}}
 
     def events():
         try:
             run_input = turn_input(req, graph, config)
             for mode, chunk in graph.stream(run_input, config, stream_mode=["custom", "updates"]):
+                # A step started (announce() in the node).
                 if mode == "custom":
                     yield sse("step", chunk)
                     continue
-                for node, update in chunk.items():
-                    if node == "__interrupt__":
+                # A step finished: a pause means it waits for answers; agent messages go to the chat.
+                for step_name, state_update in chunk.items():
+                    if step_name == "__interrupt__":
                         yield sse("waiting", {})
-                    elif isinstance(update, dict):
-                        for message in update.get("messages", []):
+                    elif isinstance(state_update, dict):
+                        for message in state_update.get("messages", []):
                             if isinstance(message, AIMessage):
                                 yield sse("message", to_chat_message(message).model_dump(mode="json"))
         except PlannerError as exc:
@@ -131,9 +137,9 @@ def chat(req: ChatRequest) -> StreamingResponse:
 @app.get("/api/chat/{thread_id}")
 def load_chat(thread_id: str) -> ChatThread:
     snapshot = app.state.graph.get_state({"configurable": {"thread_id": thread_id}})
-    values = snapshot.values or {}
+    saved_state = snapshot.values or {}
     return ChatThread(
-        messages=[to_chat_message(m) for m in values.get("messages", [])],
+        messages=[to_chat_message(message) for message in saved_state.get("messages", [])],
         waiting=bool(snapshot.interrupts),
-        details=values.get("details"),
+        details=saved_state.get("trip_details"),
     )

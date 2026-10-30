@@ -11,6 +11,8 @@ from app.schemas import (
     Change,
     Currency,
     DayPlan,
+    FlightOption,
+    HotelOption,
     JourneyTime,
     Research,
     TripDetails,
@@ -20,19 +22,32 @@ from app.schemas import (
 
 
 class TripState(TypedDict, total=False):
+    # -- From the API, every turn --
     messages: Annotated[list[AnyMessage], add_messages]  # the conversation; new ones are appended
-    details: TripDetails  # values the user set in the Trip details panel
+    trip_details: TripDetails  # values the user set in the Trip details panel
     currency: Currency  # the app-wide currency setting
-    trip: TripRequest  # set by intake once everything required is known and valid
-    overview: TripOverview  # set by overview
-    days: list[DayPlan]  # set by days
-    budget: BudgetBreakdown  # set by budget
-    rebalances: int  # rebalance passes for the current plan; intake resets it to 0
-    change: Change  # set by intake: how much of the plan to redo
-    days_to_change: list[int]  # set by intake when change is "days"
-    spend_range: tuple[float, float]  # set by intake: what the plan may cost, lowest to highest
-    outline_change: str  # set by check_outline: what the user wants changed in the outline ("" = approved)
-    journey: JourneyTime  # set by intake: the travel time looked up on the web, for journey_route
-    journey_route: str  # e.g. "Lahore to Skardu by road"; a new route gets a new lookup
-    research: Research  # set by research: what the web says about the trip, with links
-    research_for: str  # which trip the research is for; the same trip isn't researched again
+
+    # -- Set by understand_request --
+    trip: TripRequest  # once everything required is known and valid
+    change_type: Change  # how much of an existing plan to redo: "new", "days", "cheaper" or "budget"
+    days_to_change: list[int]  # the day numbers to redo when change_type is "days"
+    spending_range: tuple[float, float]  # what the plan may cost, lowest to highest
+    journey_time: JourneyTime  # the travel time looked up on the web, for journey_route
+    journey_route: str  # e.g. "lahore to skardu by road"; a new route gets a new lookup
+
+    # -- Set by the searches (each says which trip it's for, so the same trip isn't searched twice) --
+    research: Research  # what the web says about the trip, with links
+    researched_for: str
+    hotel_options: list[HotelOption]  # live offers, the best fits for the budget first
+    hotels_searched_for: str
+    flight_options: list[FlightOption]  # live offers when the group flies
+    flights_searched_for: str
+
+    # -- Set while planning --
+    overview: TripOverview  # the outline: summary, where to stay, a theme per day, tips
+    picked_hotel: HotelOption | None  # the stay at its live price (the first offer, or the user's pick)
+    picked_flight: FlightOption | None  # shown apart from the budget
+    outline_change_request: str  # what the user wants changed in the outline ("" = approved)
+    day_plans: list[DayPlan]  # each day's activities, meals and transport
+    cost_breakdown: BudgetBreakdown  # the plan's costs, added up in Python
+    rebalance_count: int  # rebalance passes for the current plan; understand_request resets it to 0

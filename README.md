@@ -22,6 +22,12 @@ lost whenever the server restarts.
 `TAVILY_API_KEY` (optional) turns on web research: real travel times, places and prices with
 source links. Without it, plans are made the same way and every price is an AI estimate.
 
+`SERP_API_KEY` (optional) turns on live hotel and flight prices (SerpApi: Google Hotels, Google
+Flights). The outline then offers 3 hotels, and 3 round-trip flights when the group flies, to pick
+from. Flights are shown apart from the budget. The free plan allows 250 searches a month: a new
+plan uses 1 (hotels) or 2 (hotels and flights); changes to a plan use none, and the same search
+within an hour is free.
+
 If `fastapi` is reported as "program not found", its launcher was removed from
 `.venv/Scripts` — run `uv sync --reinstall-package fastapi`, or start the same
 server directly with `uv run uvicorn app.main:app --reload --port 8010`.
@@ -47,21 +53,28 @@ backend/
     config.py   # settings from backend/.env (models, keys, DATABASE_URL)
     memory.py   # checkpointer: Supabase Postgres, or memory without DATABASE_URL
     llm.py      # get_llm(provider), structured_llm(schema, primary, fallback)
-    agent/      # the chat agent (LangGraph): intake -> (ask, pauses for answers) -> research -> overview -> check_outline
-                #   (pauses) -> days -> budget (-> rebalance, up to 2x) -> reply; changes go to redo_days or straight to budget
-      graph.py    # every node (intake, ask, research, overview, check_outline, days, redo_days, budget, rebalance,
-                  #   reply) + build_graph()
-      state.py    # TripState: what the graph remembers per conversation
-      common.py   # announce(), ask_llm() (model call + fallback), PlannerError, new_id()
-      prompts.py  # every prompt, plus describe() / describe_research() (the trip and its findings as prompt text)
+    agent/      # the chat agent (LangGraph): understand_request -> (ask_questions, pauses for answers) ->
+                #   research_trip + find_hotels + find_flights (in parallel) -> outline_trip -> review_outline
+                #   (pauses; pick a hotel and flight) -> plan_days -> add_up_costs (-> rebalance_costs, up to 2x)
+                #   -> send_plan; changes go to replan_days or straight to add_up_costs
+      graph.py    # the map: flow diagram, the routing decisions, build_graph()
+      intake.py   # understand_request (read the request, check the trip, questions, what changed) + ask_questions
+      search.py   # what the web says: journey time, research_trip, find_hotels, find_flights (last three in parallel)
+      planning.py # outline_trip, review_outline, plan_days, replan_days
+      costs.py    # add_up_costs, rebalance_costs, send_plan
+      state.py    # TripState: what the graph remembers per conversation, grouped by who sets it
+      common.py   # announce(), ask_llm() (model call, the other provider as fallback), PlannerError, new_message_id()
+      prompts.py  # every prompt, plus the text around them: describe_trip(), recent_conversation(), calendar_text(), ...
     tools/      # thin clients for external services
       tavily.py   # web search (optional): search(), search_all() in parallel
+      serpapi.py  # live offers (optional): hotels() from Google Hotels, flights() from Google Flights
     budget.py   # budget totals, calculated in Python from the estimates
     schemas.py  # TripRequest, TripDetails, ChatRequest, LLM outputs, TripPlan, ChatMessage
 frontend/
   src/
     app/          # page + layout (top bar: CurrencySelect, ThemeToggle)
-    components/   # Chat (runs the conversation) -> ChatInput, Message, QuestionCard, OutlineCard,
+    components/   # Chat (runs the conversation) -> ChatInput, Message, QuestionCard, OutlineCard (with hotel and
+                  #   flight choices),
                   #   AgentActivity, PlanView, SourceLink (price source or "AI estimate"),
                   #   TripDetailsPanel (optional fixed values)
                   # CurrencySelect (app-wide currency), ThemeToggle, Spinner, BackendStatus,

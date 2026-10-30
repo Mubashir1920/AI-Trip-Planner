@@ -55,10 +55,35 @@ export type TripOverview = {
   tips: string[];
 };
 
-/** The outline the agent asks the user to check: plan the days, or say what to change. */
+/** A live hotel offer (Google Hotels). */
+export type HotelOption = {
+  name: string;
+  nightly_cost: number; // whole group (all its rooms), trip currency
+  rooms: number; // rooms of two
+  rating: number; // Google rating out of 5; 0 when it has none
+  reviews: number;
+  link: string; // the hotel's site, or its Google Hotels search
+};
+
+/** A live round-trip flight offer (Google Flights). Not part of the budget. */
+export type FlightOption = {
+  airline: string; // every airline on the way there
+  price: number; // round trip, whole group, trip currency
+  stops: number; // on the way there
+  hours: number; // on the way there
+  departs: string; // local time, "2026-12-10 08:15"
+  arrives: string; // local time at the destination
+  link: string; // the search on Google Flights
+};
+
+/** The outline the agent asks the user to check: pick a hotel and flight, plan the days, or say what to change. */
 export type TripOutline = {
   trip: TripRequest;
   overview: TripOverview;
+  hotels: HotelOption[]; // live offers; empty without live prices
+  flights: FlightOption[]; // live offers when the group flies
+  hotel: number; // the hotel picked so far, by its place in hotels
+  flight: number;
 };
 
 export type Itinerary = {
@@ -83,6 +108,8 @@ export type TripPlan = {
   trip: TripRequest;
   itinerary: Itinerary;
   budget: BudgetBreakdown;
+  hotel: HotelOption | null; // the picked hotel when the stay is a live price
+  flight: FlightOption | null; // the picked flight; not part of the budget
 };
 
 // ---- API: chat ----
@@ -148,6 +175,7 @@ export type Health = {
   status: string;
   llm_providers: Record<string, boolean>; // provider name -> API key configured
   web_research: boolean; // Tavily key configured: plans use web prices with links
+  live_prices: boolean; // SerpApi key configured: live hotel and flight offers
   memory: "postgres" | "in-memory"; // where conversations are saved
 };
 

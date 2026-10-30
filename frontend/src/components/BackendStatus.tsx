@@ -30,6 +30,7 @@ export default function BackendStatus() {
       ? `Planner online, but missing an API key for ${missing.join(" and ")}.`
       : `Planner online with ${ready.join(" and ")}.`;
     text += state.health.web_research ? " Web research is on." : " Web research is off: prices are AI estimates.";
+    text += state.health.live_prices ? " Live hotel and flight prices are on." : " Live hotel and flight prices are off.";
   }
 
   return (

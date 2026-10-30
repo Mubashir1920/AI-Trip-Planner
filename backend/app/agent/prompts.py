@@ -1,7 +1,15 @@
-"""Every prompt the agent sends, plus describe() and describe_research(): the trip and what the
-web says about it, as prompt text."""
+"""Every prompt the agent sends, and the text that goes with them: the conversation, the calendar,
+the trip (describe()), and what the web says about it."""
 
-from app.schemas import BudgetBreakdown, CheckedField, Research, TripRequest, WebResult
+from datetime import date, timedelta
+
+from langchain_core.messages import AnyMessage, HumanMessage
+
+from app.agent.state import TripState
+from app.schemas import BudgetBreakdown, CheckedField, FlightOption, Research, TripDetails, TripRequest, WebResult
+
+# Intake reads only the latest messages, so long conversations don't grow its cost.
+RECENT_MESSAGES = 20
 
 # ---- Intake ----
 
@@ -47,13 +55,13 @@ Questions:
   and that you'll plan for the minimum the trip needs if they're not sure.
 - extra_questions: up to {max_extra} questions of your own, only once the destination is known, about things that
   change this plan and that you can't tell yet. For a trip within driving distance, that's usually how they're
-  getting there (own car, bus, train) and where from. When they fly, don't ask how they travel or where from:
-  flights aren't planned here. Ask about who's going or special needs only when the conversation hints at it
+  getting there (own car, bus, train) and where from. When they fly, don't ask how they travel, but ask which city
+  they fly from unless the conversation says: flights are searched from there. Ask about who's going or special needs only when the conversation hints at it
   (kids, a parent, a wheelchair). Ask about nothing else: the planner picks where to stay and what to do itself,
   so never ask about accommodation, activities or "any preferences?". Never ask about anything the user already
   said. Leave it empty when you have what you need.
   Examples, for a user paying in PKR:
-  - "Istanbul for two": transport "flying, then taxis and public transport"; no extra questions.
+  - "Istanbul for two": transport "flying, then taxis and public transport"; ask only which city they fly from.
   - "Murree, 4 friends in one car": transport "driving their own car"; ask only which city they're driving from.
   - "Hunza for 3": ask how they're getting there and from which city.{fixed}"""
 
@@ -82,6 +90,12 @@ and the URL of the result it comes from.
 Use only what the results say: never invent a price or a URL. Skip results that are vague or about another
 place. At most 15 findings, the most useful for planning first."""
 
+# ---- Flights (the search needs airport codes) ----
+
+AIRPORTS_PROMPT = """Give the IATA codes of the airports with passenger flights that serve each place, the main one
+first, comma separated, at most 3 (Istanbul: "IST,SAW"; Lahore: "LHE"). For a place without an airport, use the
+nearest one with flights."""
+
 # ---- Planning ----
 
 BASE_RULES = """You are a practical, budget-conscious travel planner.
@@ -99,6 +113,7 @@ one theme per day for exactly {days} days, and money-saving tips.
 Travel takes real time, about 12 hours of it a day at most. When the journey takes more than about 6 hours each
 way, the first day(s) are for getting there and the last for getting home, with themes that say so
 (e.g. "Drive Lahore to Chilas"); only the days in between are for seeing the place.
+When their flight is given, plan the first day from when it lands.
 Leave roughly two thirds of the budget for food, activities and transport."""
 
 DAYS_PROMPT = BASE_RULES + """
@@ -110,6 +125,7 @@ Match transport to how the group travels: with their own car, plan fuel and park
 When they go by road or train, the journey there and home are transport items on the travel days in the
 themes (for a short journey, the start of day 1 and the end of the last day), priced for the whole group
 (fuel for each car, or a ticket for each person). A travel day holds only the journey, meals and short stops.
+When their flight is given, plan the first day from when it lands, with a taxi or transfer from the airport.
 The day-by-day items must total about {spend:g} {currency} or less (the rest pays for the stay)."""
 
 REDO_DAYS_PROMPT = BASE_RULES + """
@@ -120,13 +136,16 @@ Keep each day's cost close to what it was, unless the traveler asks otherwise.""
 
 REBALANCE_PROMPT = BASE_RULES + """
 Adjust an already-planned trip. It costs {total:g} {currency} and should cost about {target:g} {currency}.
-{change}
-Make the smallest changes that get there: a few items or the place to stay, not everything.
+{direction}
+Make the smallest changes that get there: a few items or the place to stay, not everything.{keep_hotel}
 Keep the same {days} days with their day numbers and themes, and the journey there and back.
 Return where to stay and every day in full, each item priced for the whole group."""
 
+# Added to REBALANCE_PROMPT when the traveler picked a hotel from live prices.
+KEEP_PICKED_HOTEL = "\nThe traveler picked the place to stay from live prices: keep it as it is and change only the days."
+
 # How to close the gap, by its direction.
-REBALANCE_CHANGES = {
+REBALANCE_DIRECTION = {
     "under": "That's {gap:g} {currency} more: upgrade where it improves the trip most (a better place to stay, "
     "nicer restaurants, more paid activities, taxis instead of buses).",
     "over": "That's {gap:g} {currency} less: cut where it matters least (a cheaper place to stay, cheaper meals, "
@@ -134,7 +153,56 @@ REBALANCE_CHANGES = {
 }
 
 
-def describe(trip: TripRequest, previous: BudgetBreakdown | None = None) -> str:
+def calendar_text(today: date) -> str:
+    """Reference dates for phrases like "next week", worked out here: models miscount days."""
+    monday = today - timedelta(days=today.weekday())
+    saturday = monday + timedelta(days=5)
+    next_month = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+    month_after = (next_month + timedelta(days=32)).replace(day=1)
+    lines = [
+        f"Today: {today:%A} {today}",
+        f"Tomorrow: {today + timedelta(days=1)}",
+        # On a Sunday, this weekend is just today: Saturday is already past.
+        f"This weekend: {max(saturday, today)} to {saturday + timedelta(days=1)}",
+        f"Next week: Monday {monday + timedelta(days=7)} to Sunday {monday + timedelta(days=13)}",
+        f"Next weekend: {saturday + timedelta(days=7)} to {saturday + timedelta(days=8)}",
+        f"Next month ({next_month:%B}): {next_month} to {month_after - timedelta(days=1)}",
+    ]
+    return "\n".join(f"- {line}" for line in lines)
+
+
+def transcript(messages: list[AnyMessage]) -> str:
+    return "\n".join(f"{'User' if isinstance(m, HumanMessage) else 'Agent'}: {m.content}" for m in messages)
+
+
+def recent_conversation(state: TripState) -> str:
+    """The latest messages, after the trip as last planned when there is one. Without it, the model
+    re-reads every value each turn and can change ones the user didn't ("end of November" moved)."""
+    messages = state["messages"]
+    recent = transcript(messages[-RECENT_MESSAGES:])
+    if "trip" not in state:
+        return recent
+    trip = state["trip"]
+    summary = describe_trip(trip)
+    if trip.budget_is_estimate:
+        summary += "\nThe budget is your estimate of the minimum this trip needs."
+    left_out = "(Earlier messages left out.) " if len(messages) > RECENT_MESSAGES else ""
+    return f"{left_out}The trip as last planned:\n{summary}\n\nThe conversation:\n{recent}"
+
+
+def describe_fixed_details(details: TripDetails) -> str:
+    fixed = {
+        "destination": details.destination,
+        "start date": details.start_date,
+        "end date": details.end_date,
+        "travelers": details.travelers,
+        "budget": details.budget,
+    }
+    known = "; ".join(f"{name}: {value}" for name, value in fixed.items() if value)
+    return f"\nThe user fixed these in Trip details. Use them and don't ask about them: {known}." if known else ""
+
+
+def describe_trip(trip: TripRequest, previous: BudgetBreakdown | None = None) -> str:
     lines = [
         f"Destination: {trip.destination}",
         f"Dates: {trip.start_date} to {trip.end_date} ({trip.days} days, {trip.nights} nights)",
@@ -162,5 +230,11 @@ def describe_research(research: Research | None) -> str:
     return "\n\nResearch from the web:\n" + "\n".join(lines)
 
 
-def describe_results(results: list[WebResult]) -> str:
+def describe_search_results(results: list[WebResult]) -> str:
     return "\n\n".join(f"URL: {r.url}\nTitle: {r.title}\n{r.content}" for r in results)
+
+
+def describe_flight(flight: FlightOption | None) -> str:
+    if not flight:
+        return ""
+    return f"\nTheir flight there lands at {flight.arrives} (local time); the flight home is on the last day."

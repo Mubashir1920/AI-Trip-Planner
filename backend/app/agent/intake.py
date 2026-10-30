@@ -1,0 +1,339 @@
+"""Understanding the request: what does the user want, and what's still missing?
+
+understand_request works in four steps:
+  1. read_with_model()    the model reads the conversation                  → Intake
+  2. check_trip()         Python merges it with Trip details and checks it    → TripRequest, or problems
+  3. build_questions()    one question per problem, plus the model's own questions
+  4. classify_change()    for a planned trip: how much of the plan the message changes
+Then it asks (ask_questions pauses the graph for the answers), answers without re-planning, or
+hands the trip to the planning steps."""
+
+from datetime import date
+
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.types import interrupt
+from pydantic import ValidationError
+
+from app.agent.common import announce, ask_llm, new_message_id
+from app.agent.prompts import FALLBACK_QUESTIONS, INTAKE_PROMPT, calendar_text, describe_fixed_details, recent_conversation
+from app.agent.search import look_up_journey_time
+from app.agent.state import TripState
+from app.schemas import (
+    BudgetBreakdown,
+    Change,
+    CheckedField,
+    Currency,
+    Intake,
+    JourneyTime,
+    Question,
+    TripDetails,
+    TripRequest,
+)
+
+# The model's own questions get one round per trip, of at most this many questions.
+MAX_EXTRA_QUESTIONS = 3
+EXTRA_QUESTION_PREFIX = "extra"  # their fields are extra-1, extra-2, ...; Python's checks use CheckedField names
+
+# A day has about this many hours for travelling or seeing places. A trip that leaves less than
+# MIN_HOURS_THERE at the destination gets the journey question. Looked-up times are off by a few
+# hours either way, so only clear cases are asked about (a 2-day Murree weekend isn't one).
+HOURS_PER_DAY = 12
+MIN_HOURS_THERE = 6
+
+# A plan should use 80-100% of the budget; "make it cheaper" must cost at most 85% of the current plan.
+MIN_BUDGET_USE = 0.8
+MAX_SHARE_WHEN_CHEAPER = 0.85
+
+# TripRequest validation errors, by the question that fixes them. Model-level errors are about dates.
+QUESTION_FOR_FIELD: dict[str, CheckedField] = {
+    "destination": "destination",
+    "start_date": "dates",
+    "end_date": "dates",
+    "travelers": "travelers",
+    "budget": "budget",
+}
+
+
+# -- Step 1: the model reads the conversation --
+
+
+def read_with_model(state: TripState, trip_details: TripDetails, currency: Currency, today: date) -> Intake:
+    # Groq first: in testing it read requests correctly in ~1 s, while Gemini took ~8 s and
+    # guessed values the user hadn't given.
+    prompt = INTAKE_PROMPT.format(
+        calendar=calendar_text(today),
+        currency=currency,
+        max_extra=MAX_EXTRA_QUESTIONS,
+        fixed=describe_fixed_details(trip_details),
+    )
+    return ask_llm(
+        Intake, prompt, recent_conversation(state), "The planner couldn't read your message right now. Try again.", primary="groq"
+    )
+
+
+# -- Step 2: Python checks the trip --
+
+
+def parse_date(text: str) -> date | None:
+    try:
+        return date.fromisoformat(text) if text else None
+    except ValueError:
+        return None
+
+
+def choose_budget(
+    reading: Intake,
+    trip_details: TripDetails,
+    destination: str,
+    budget_asked: bool,
+    previous_trip: TripRequest | None,
+) -> tuple[float, bool]:
+    """The budget to plan with, and whether it's the model's estimate of the minimum (0 = ask).
+
+    The user is always asked for a budget first. The model's estimate is accepted only after that
+    (the answer gave no usable amount), or when changing a plan already built on an estimate. It
+    never replaces an amount the user gave for this trip ("make it cheaper" can read as "cheapest")."""
+    # An amount in Trip details, or one the user gave: use it.
+    if trip_details.budget:
+        return trip_details.budget, False
+    if not reading.budget_is_estimate:
+        return reading.budget, False
+
+    # The model estimated it. Keep an amount the user gave earlier for this destination instead.
+    planned_before = previous_trip is not None and previous_trip.destination.lower() == destination.lower()
+    if planned_before and not previous_trip.budget_is_estimate:
+        return previous_trip.budget, False
+
+    # Accept the estimate only once the budget was asked for (or the plan was built on one).
+    if budget_asked or planned_before:
+        return reading.budget, True
+    return 0, False  # not asked for this trip yet: ask before estimating
+
+
+def check_trip(
+    reading: Intake,
+    trip_details: TripDetails,
+    currency: Currency,
+    today: date,
+    asked_fields: set[str],
+    previous_trip: TripRequest | None,
+    journey_time: JourneyTime | None,
+) -> tuple[TripRequest | None, dict[CheckedField, str]]:
+    """The trip as the model read it, with the user's Trip details winning, and the travel time
+    from the web when it was looked up. Returns the checked trip, or the problems:
+    field -> reason ("" when the value is just missing)."""
+    # Trip details win over what the model read.
+    destination = trip_details.destination.strip() or reading.destination.strip()
+    start = trip_details.start_date or parse_date(reading.start_date)
+    end = trip_details.end_date or parse_date(reading.end_date)
+    travelers = trip_details.travelers or reading.travelers
+    budget, budget_is_estimate = choose_budget(reading, trip_details, destination, "budget" in asked_fields, previous_trip)
+
+    # Anything required still missing: ask for it.
+    has_value: dict[CheckedField, bool] = {
+        "destination": bool(destination),
+        "dates": bool(start and end),
+        "travelers": travelers >= 1,
+        "budget": budget > 0,
+    }
+    missing = {field: "" for field, known in has_value.items() if not known}
+    if missing:
+        return None, missing
+
+    # Build the trip; TripRequest's rules catch invalid values (past dates, a trip too long).
+    try:
+        trip = TripRequest.model_validate(
+            {
+                "destination": destination,
+                "start_date": start,
+                "end_date": end,
+                "travelers": travelers,
+                "budget": budget,
+                "currency": currency,
+                "origin": reading.origin.strip()[:100],
+                "transport": reading.transport[:300],
+                "journey_hours": journey_time.hours if journey_time else max(reading.journey_hours, 0),
+                "journey_source": journey_time.source_url if journey_time else "",
+                "preferences": reading.preferences[:500],
+                "budget_is_estimate": budget_is_estimate,
+                "spend_less": reading.spend_less,
+            },
+            context={"today": today},  # "in the past" means before the user's today
+        )
+    except ValidationError as exc:
+        invalid: dict[CheckedField, str] = {}
+        for error in exc.errors():
+            field = QUESTION_FOR_FIELD.get(str(error["loc"][0]) if error["loc"] else "", "dates")
+            invalid[field] = error["msg"].removeprefix("Value error, ")
+        return None, invalid
+
+    # A journey that leaves almost no time there is asked about once. After the answer, or once a
+    # plan for this destination and length was made, the user has decided, and planning gives the
+    # journey its own days.
+    hours_there = trip.days * HOURS_PER_DAY - 2 * trip.journey_hours
+    planned_at_this_length = (
+        previous_trip is not None
+        and previous_trip.destination.lower() == trip.destination.lower()
+        and previous_trip.days == trip.days
+    )
+    if hours_there < MIN_HOURS_THERE and not ("journey" in asked_fields or planned_at_this_length):
+        days_text = f"{trip.days} day{'s' if trip.days > 1 else ''}"
+        if trip.journey_source:  # looked up on the web, so the hours can be quoted
+            reason = f"Getting from {trip.origin} to {trip.destination} takes about {trip.journey_hours:.0f} hours each way"
+        else:  # the model's guess: too rough to quote
+            reason = f"{trip.destination} is a long way to travel"
+        return None, {"journey": f"{reason}, so {days_text} would leave almost no time there"}
+    return trip, {}
+
+
+# -- Step 3: what to ask --
+
+
+def fields_asked_since_last_plan(messages: list[AnyMessage]) -> set[str]:
+    """The fields of every question asked about the trip being worked out now."""
+    asked_fields: set[str] = set()
+    for message in reversed(messages):
+        if not isinstance(message, AIMessage):
+            continue
+        if "plan" in message.additional_kwargs:
+            break  # questions before the last plan were about an earlier trip
+        asked_fields.update(question["field"] for question in message.additional_kwargs.get("questions", []))
+    return asked_fields
+
+
+def build_questions(
+    problems: dict[CheckedField, str],
+    reading: Intake,
+    currency: Currency,
+    may_add_own_questions: bool,
+) -> list[Question]:
+    """A question for each problem, in the model's words when it wrote one (invalid values say why),
+    then the model's own questions when it may still ask them."""
+    # One question per problem: the model's wording, or ours; the reason first when there is one.
+    model_wording = {question.field: question.text for question in reading.questions if question.text.strip()}
+    questions = []
+    for field, reason in problems.items():
+        text = model_wording.get(field) or FALLBACK_QUESTIONS[field].format(currency=currency)
+        questions.append(Question(field=field, text=f"{reason.rstrip('.')}. {text}" if reason else text))
+
+    # Then the model's own questions (how they travel, from where), capped.
+    if may_add_own_questions:
+        own_questions = [text.strip() for text in reading.extra_questions if text.strip()]
+        for number, text in enumerate(own_questions[:MAX_EXTRA_QUESTIONS], start=1):
+            questions.append(Question(field=f"{EXTRA_QUESTION_PREFIX}-{number}", text=text))
+    return questions
+
+
+# -- Step 4: how much of an existing plan to redo --
+
+
+def is_same_trip(a: TripRequest | None, b: TripRequest, ignore: tuple[str, ...] = ()) -> bool:
+    # These are the model's reading of the chat, redone each turn, so only the hard values count.
+    model_readings = {"origin", "transport", "journey_hours", "journey_source", "preferences", "spend_less", *ignore}
+    return a is not None and a.model_dump(exclude=model_readings) == b.model_dump(exclude=model_readings)
+
+
+def classify_change(reading: Intake, trip: TripRequest, state: TripState) -> Change:
+    """The model's reading of the change, checked against what actually changed in the trip."""
+    previous_trip = state.get("trip")
+    if "day_plans" not in state:
+        return "new"  # nothing planned yet
+
+    # "Swap day 3": only when those days exist and nothing else about the trip changed.
+    if reading.change == "days":
+        day_numbers = set(reading.days_to_change)
+        if day_numbers and day_numbers <= set(range(1, trip.days + 1)) and is_same_trip(previous_trip, trip):
+            return "days"
+
+    # "Make it cheaper" or a new budget: only when nothing but the budget changed.
+    if reading.change in ("cheaper", "budget") and is_same_trip(previous_trip, trip, ignore=("budget",)):
+        return reading.change
+    return "new"
+
+
+def spending_range_for(
+    trip: TripRequest, change_type: Change, asked_cheaper: bool, current_costs: BudgetBreakdown | None
+) -> tuple[float, float]:
+    """What the plan may cost, lowest to highest. A new plan or budget should use most of the budget,
+    unless the budget is only a ceiling; a request to spend less must come in clearly under the
+    current plan, even with other changes; and changing some days never upgrades the rest."""
+    max_spend = trip.budget
+    if asked_cheaper and current_costs:
+        max_spend = min(max_spend, current_costs.total * MAX_SHARE_WHEN_CHEAPER)
+    should_fill_budget = change_type in ("new", "budget") and not (trip.budget_is_estimate or trip.spend_less)
+    min_spend = trip.budget * MIN_BUDGET_USE if should_fill_budget else 0.0
+    return min_spend, max_spend
+
+
+# -- The nodes --
+
+
+def understand_request(state: TripState, config: RunnableConfig) -> TripState:
+    announce("understand_request")
+    trip_details = state.get("trip_details") or TripDetails()
+    currency = state.get("currency", "PKR")
+    # The user's date, sent by /api/chat with each run; the server's date when it's missing.
+    today = parse_date(config["configurable"].get("today", "")) or date.today()
+    asked_fields = fields_asked_since_last_plan(state["messages"])
+
+    # 1. The model reads the conversation.
+    reading = read_with_model(state, trip_details, currency, today)
+
+    # The real travel time from the web, for the journey check (kept in state for later turns).
+    destination = trip_details.destination.strip() or reading.destination.strip()
+    journey_update = look_up_journey_time(reading.origin.strip(), destination, reading.transport, state)
+
+    # 2. Python checks the trip.
+    trip, problems = check_trip(
+        reading, trip_details, currency, today, asked_fields, state.get("trip"), journey_update.get("journey_time")
+    )
+
+    # 3. Questions: one per problem, plus the model's own (only on the way to a plan, one round per trip).
+    may_add_own_questions = reading.action == "plan" and not any(
+        field.startswith(EXTRA_QUESTION_PREFIX) for field in asked_fields
+    )
+    questions = build_questions(problems, reading, currency, may_add_own_questions)
+    if questions:
+        message = AIMessage(
+            " ".join(question.text for question in questions),
+            id=new_message_id(),
+            additional_kwargs={"questions": [question.model_dump() for question in questions]},
+        )
+        return {"messages": [message], **journey_update}
+
+    # Nothing to re-plan (a thank-you, a question about the plan): just answer.
+    if (
+        reading.action == "reply"
+        and reading.reply.strip()
+        and "cost_breakdown" in state
+        and is_same_trip(state.get("trip"), trip)
+    ):
+        return {"messages": [AIMessage(reading.reply, id=new_message_id())], **journey_update}
+
+    # 4. How much of the plan to redo, and what the new plan may cost.
+    change_type = classify_change(reading, trip, state)
+    # With other changes it's a new plan that must also cost less. The model often reads such a
+    # message as "new", so spend_less switching on counts too.
+    previous_trip = state.get("trip")
+    asked_cheaper = reading.change == "cheaper" or (trip.spend_less and not (previous_trip and previous_trip.spend_less))
+    return {
+        "trip": trip,
+        "change_type": change_type,
+        "days_to_change": sorted(set(reading.days_to_change)) if change_type == "days" else [],
+        "spending_range": spending_range_for(trip, change_type, asked_cheaper, state.get("cost_breakdown")),
+        "rebalance_count": 0,
+        "outline_change_request": "",
+        **journey_update,
+    }
+
+
+def ask_questions(state: TripState) -> TripState:
+    questions = state["messages"][-1].additional_kwargs["questions"]
+    # The graph pauses here and is saved. /api/chat resumes it with Command(resume={field: answer});
+    # the node then runs again from the top, and interrupt() returns those answers.
+    answers: dict[str, str] = interrupt({"questions": questions})
+
+    # The answers go into the conversation as "question → answer" lines, for the model to read next.
+    lines = [f"{question['text']} → {answers.get(question['field'], '').strip() or '(no answer)'}" for question in questions]
+    return {"messages": [HumanMessage("\n".join(lines), id=new_message_id(), additional_kwargs={"answers": answers})]}

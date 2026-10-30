@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from langchain_core.messages import AnyMessage
+from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage
 from langgraph.config import get_stream_writer
 from pydantic import BaseModel
 
@@ -13,20 +13,22 @@ class PlannerError(Exception):
     """The planner couldn't finish a step; the message is safe to show users."""
 
 
-def new_id() -> str:
+def new_message_id() -> str:
     # Messages get ids up front so streamed and reloaded messages match in the UI.
     return str(uuid4())
 
 
-# Steps shown in the activity panel while the graph runs.
+# Steps shown in the activity panel while the graph runs, by node name.
 STEP_LABELS = {
-    "intake": "Reading your message",
-    "research": "Looking up places and prices",
-    "overview": "Outlining your trip",
-    "days": "Planning each day",
-    "budget": "Adding up the budget",
-    "rebalance": "Balancing the budget",
-    "redo_days": "Changing those days",
+    "understand_request": "Reading your message",
+    "research_trip": "Looking up places and prices",
+    "find_hotels": "Finding hotels",
+    "find_flights": "Finding flights",
+    "outline_trip": "Outlining your trip",
+    "plan_days": "Planning each day",
+    "add_up_costs": "Adding up the budget",
+    "rebalance_costs": "Balancing the budget",
+    "replan_days": "Changing those days",
 }
 
 
@@ -37,13 +39,17 @@ def announce(step: str) -> None:
 
 def ask_llm[T: BaseModel](
     schema: type[T],
-    messages: list[AnyMessage],
+    prompt: str,
+    request: str | list[AnyMessage],
     failure: str,
     primary: Provider,
-    fallback: Provider,
 ) -> T:
-    """Ask `primary` for a `schema` object, falling back to `fallback`; if both fail,
-    raise `failure` as a PlannerError users can see."""
+    """Ask `primary` for a `schema` object, falling back to the other provider; if both fail,
+    raise `failure` as a PlannerError users can see. `request` is the user turn, or for a retry
+    the conversation after the prompt."""
+    fallback: Provider = "gemini" if primary == "groq" else "groq"
+    # The prompt first, then the user turn (or the retry conversation).
+    messages = [SystemMessage(prompt), *([HumanMessage(request)] if isinstance(request, str) else request)]
     try:
         return structured_llm(schema, primary=primary, fallback=fallback).invoke(messages)
     except Exception as exc:

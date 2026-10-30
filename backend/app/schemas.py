@@ -227,6 +227,35 @@ class WebResult(BaseModel):
     content: str  # the page's relevant text, trimmed
 
 
+# ---- Live offers from the hotel and flight search tool (tools/serpapi.py) ----
+
+
+class HotelOption(BaseModel):
+    name: str
+    nightly_cost: float  # for the whole group (all its rooms), trip currency
+    rooms: int  # rooms of two
+    rating: float = 0  # Google rating out of 5; 0 when it has none
+    reviews: int = 0
+    link: str = ""  # the hotel's site, or its Google Hotels search
+
+
+class FlightOption(BaseModel):
+    airline: str  # every airline on the way there, e.g. "PIA, Qatar Airways"
+    price: float  # round trip, whole group, trip currency
+    stops: int  # on the way there
+    hours: float  # on the way there, first take-off to last landing
+    departs: str  # local time, "2026-12-10 08:15"
+    arrives: str  # local time at the destination
+    link: str = ""  # the search on Google Flights, where it can be booked
+
+
+class Airports(BaseModel):
+    """Output of the airport lookup for the flight search."""
+
+    origin: str = Field(description='IATA codes of the airports serving the city they start from, comma separated, e.g. "LHE" or "IST,SAW"')
+    destination: str = Field(description='IATA codes of the airports serving the destination, comma separated')
+
+
 # ---- Assembled in Python from the nodes' outputs ----
 
 
@@ -257,6 +286,8 @@ class TripPlan(BaseModel):
     trip: TripRequest
     itinerary: Itinerary
     budget: BudgetBreakdown
+    hotel: HotelOption | None = None  # the picked hotel when the stay is a live price
+    flight: FlightOption | None = None  # the picked flight; not part of the budget
 
 
 class Question(BaseModel):
@@ -267,10 +298,14 @@ class Question(BaseModel):
 
 
 class TripOutline(BaseModel):
-    """The outline the user checks before the days are planned."""
+    """The outline the user checks before the days are planned, with the live offers to pick from."""
 
     trip: TripRequest
     overview: TripOverview
+    hotels: list[HotelOption] = []
+    flights: list[FlightOption] = []
+    hotel: int = 0  # the hotel picked so far (the outline's stay), by its place in hotels
+    flight: int = 0
 
 
 class ChatMessage(BaseModel):

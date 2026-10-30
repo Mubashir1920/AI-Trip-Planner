@@ -1,6 +1,6 @@
 import SourceLink from "@/components/SourceLink";
-import type { BudgetBreakdown, DayPlan, PlanItem, TripPlan } from "@/lib/types";
-import { money, shortDate } from "@/lib/format";
+import type { BudgetBreakdown, DayPlan, FlightOption, PlanItem, TripPlan } from "@/lib/types";
+import { duration, flightTime, money, shortDate } from "@/lib/format";
 
 const TIMES: PlanItem["time_of_day"][] = ["morning", "afternoon", "evening"];
 const CATEGORY_LABEL: Record<PlanItem["category"], string> = {
@@ -9,13 +9,14 @@ const CATEGORY_LABEL: Record<PlanItem["category"], string> = {
   transport: "Transport",
 };
 
-/** The finished plan: overview, budget, where to stay, each day, tips. */
+/** The finished plan: overview, budget, where to stay, flights, each day, tips. */
 export default function PlanView({ plan }: { plan: TripPlan }) {
-  const { trip, itinerary, budget } = plan;
+  const { trip, itinerary, budget, hotel, flight } = plan;
   const days = itinerary.days.length;
   const cur = trip.currency;
+  const live = Boolean(hotel); // the stay is a live Google Hotels price
   const sourced =
-    Boolean(itinerary.accommodation.source_url) ||
+    (!live && Boolean(itinerary.accommodation.source_url)) ||
     itinerary.days.some((day) => day.items.some((item) => item.source_url));
 
   return (
@@ -40,7 +41,10 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
           budget={budget}
           limit={trip.budget}
           estimated={trip.budget_is_estimate}
+          live={live}
           sourced={sourced}
+          flight={flight}
+          travelers={trip.travelers}
           currency={cur}
         />
 
@@ -49,11 +53,15 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
           <p className="mt-3 text-xl font-semibold">{itinerary.accommodation.area}</p>
           <p className="mt-1 text-muted">{itinerary.accommodation.suggestion}</p>
           <p className="mt-4 text-sm text-muted">
-            About {money(itinerary.accommodation.nightly_cost, cur)} a night for the group ·{" "}
+            {live ? "" : "About "}
+            {money(itinerary.accommodation.nightly_cost, cur)} a night for the group ·{" "}
+            {live && <span className="font-medium text-ok">Live price · </span>}
             <SourceLink url={itinerary.accommodation.source_url} />
           </p>
         </section>
       </div>
+
+      {flight && <FlightCard flight={flight} travelers={trip.travelers} currency={cur} />}
 
       {itinerary.days.map((day) => (
         <DayCard key={day.day} day={day} date={shortDate(trip.start_date, day.day - 1)} currency={cur} />
@@ -77,15 +85,30 @@ function BudgetSummary({
   budget,
   limit,
   estimated,
+  live,
   sourced,
+  flight,
+  travelers,
   currency,
 }: {
   budget: BudgetBreakdown;
   limit: number;
   estimated: boolean; // the agent assumed the minimum budget because the user didn't give one
+  live: boolean; // the stay is a live hotel price
   sourced: boolean; // some prices come from web research
+  flight: FlightOption | null; // shown apart: the budget doesn't cover flights
+  travelers: number;
   currency: string;
 }) {
+  const others = sourced
+    ? "prices with a link come from web research; the rest are AI estimates"
+    : "prices are AI estimates";
+  const note = live
+    ? `The stay is a live price from Google Hotels; other ${others}.`
+    : sourced
+      ? "Prices with a link come from web research; the rest are AI estimates. None are live quotes."
+      : "All prices are AI estimates, not live quotes.";
+
   const rows = [
     ["Stay", budget.accommodation],
     ["Food", budget.food],
@@ -106,6 +129,12 @@ function BudgetSummary({
           : `${money(budget.remaining, currency)} left over`}
       </p>
       {estimated && <p className="mt-1 text-sm text-muted">The budget is the agent&apos;s estimate of the minimum.</p>}
+      {flight && (
+        <p className="mt-1 text-sm text-muted">
+          Flights not included: <span className="tabular-nums">{money(flight.price, currency)}</span> return for{" "}
+          {travelers} traveler{travelers === 1 ? "" : "s"}.
+        </p>
+      )}
 
       <dl className="mt-5 flex flex-col gap-3">
         {rows.map(([label, amount]) => (
@@ -123,10 +152,47 @@ function BudgetSummary({
           </div>
         ))}
       </dl>
-      <p className="mt-4 text-xs text-muted">
-        {sourced
-          ? "Prices with a link come from web research; the rest are AI estimates. None are live quotes."
-          : "All prices are AI estimates, not live quotes."}
+      <p className="mt-4 text-xs text-muted">{note}</p>
+    </section>
+  );
+}
+
+function FlightCard({ flight, travelers, currency }: { flight: FlightOption; travelers: number; currency: string }) {
+  return (
+    <section className="rounded-3xl bg-surface p-6 sm:p-8">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h3 className="font-wide text-lg font-semibold">Flights</h3>
+        <p className="text-sm text-muted">Not part of the budget</p>
+      </div>
+      <div className="mt-3 flex flex-wrap justify-between gap-x-6 gap-y-2">
+        <div className="min-w-0">
+          <p className="text-xl font-semibold text-pretty">{flight.airline}</p>
+          <p className="mt-1 text-muted">
+            Out {flightTime(flight.departs)}, lands {flightTime(flight.arrives)} · {duration(flight.hours)} ·{" "}
+            {flight.stops === 0 ? "Nonstop" : `${flight.stops} stop${flight.stops === 1 ? "" : "s"}`}
+          </p>
+        </div>
+        <div className="shrink-0 sm:text-right">
+          <p className="font-wide text-2xl font-semibold tabular-nums">{money(flight.price, currency)}</p>
+          <p className="text-sm text-muted">
+            return for {travelers} traveler{travelers === 1 ? "" : "s"}
+          </p>
+        </div>
+      </div>
+      <p className="mt-4 text-sm text-muted">
+        <span className="font-medium text-ok">Live price</span> · the flight home is on your last day ·{" "}
+        {flight.link ? (
+          <a
+            href={flight.link}
+            target="_blank"
+            rel="noreferrer"
+            className="underline decoration-dotted underline-offset-2 transition-colors hover:text-accent"
+          >
+            See times and book on Google Flights
+          </a>
+        ) : (
+          "Google Flights"
+        )}
       </p>
     </section>
   );
