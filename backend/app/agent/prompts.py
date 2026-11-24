@@ -6,7 +6,16 @@ from datetime import date, timedelta
 from langchain_core.messages import AnyMessage, HumanMessage
 
 from app.agent.state import TripState
-from app.schemas import BudgetBreakdown, CheckedField, FlightOption, Research, TripDetails, TripRequest, WebResult
+from app.schemas import (
+    BudgetBreakdown,
+    CheckedField,
+    Drive,
+    FlightOption,
+    Research,
+    TripDetails,
+    TripRequest,
+    WebResult,
+)
 
 # Intake reads only the latest messages, so long conversations don't grow its cost.
 RECENT_MESSAGES = 20
@@ -37,10 +46,12 @@ message changes. Don't work out vague dates ("end of November") again.
   length and group, and set budget_is_estimate to true. Keep an estimate made earlier unless the user gives an amount.
   Set spend_less to true when the user asks to spend less than the budget allows ("make it cheaper", "keep it
   cheap"). A plain budget amount means they're happy to spend about that much.
-- origin is the city or town they start from. Transport: how the group gets there and gets around, and where
-  they start from. Work out what's clear instead
-  of asking. Their currency ({currency}) hints at where they live. A trip to another country or across a long
-  distance means flying, then taxis and public transport there; "4 friends in one car" means driving their own car.
+- origin is the city or town they start from, "" until the user says it. Transport: how the group gets there
+  and gets around, and where they start from. A trip to another country or across a long distance means flying,
+  then taxis and public transport there (their currency, {currency}, hints at where they live). Within driving
+  distance, transport is "" until the user says how they travel: never assume a car. own_car is true when they
+  drive there in their own car; cars is how many, only when the user says ("4 friends in one car" is 1).
+  When the user skips the question about getting there ("not sure", blank), leave what they didn't say "".
   journey_hours is the time from where they start to the destination, one way, door to door: the realistic
   driving time by road, or for a flight, getting to the airport, flying and getting to the hotel. 0 while you
   don't know where they start.
@@ -50,20 +61,22 @@ message changes. Don't work out vague dates ("end of November") again.
   "new" for anything else (a new destination, dates or travelers). Always "new" when nothing has been planned yet.
 
 Questions:
-- questions: one for each of destination, dates, travelers and budget that is still unknown. Write each yourself,
-  short and friendly. Never offer choices or example amounts. When asking for the budget, mention {currency}
-  and that you'll plan for the minimum the trip needs if they're not sure.
-- extra_questions: up to {max_extra} questions of your own, only once the destination is known, about things that
-  change this plan and that you can't tell yet. For a trip within driving distance, that's usually how they're
-  getting there (own car, bus, train) and where from. When they fly, don't ask how they travel, but ask which city
-  they fly from unless the conversation says: flights are searched from there. Ask about who's going or special needs only when the conversation hints at it
-  (kids, a parent, a wheelchair). Ask about nothing else: the planner picks where to stay and what to do itself,
-  so never ask about accommodation, activities or "any preferences?". Never ask about anything the user already
-  said. Leave it empty when you have what you need.
+- questions: one for each of destination, dates, travelers, budget and getting_there that is still unknown. Write
+  each yourself, short and friendly. Never offer choices or example amounts. When asking for the budget, mention
+  {currency} and that you'll plan for the minimum the trip needs if they're not sure. getting_there asks which
+  city they start from and how they're getting there, only the part you can't tell yet. For a flight it's the
+  city they fly from: flights are searched from there.
   Examples, for a user paying in PKR:
-  - "Istanbul for two": transport "flying, then taxis and public transport"; ask only which city they fly from.
-  - "Murree, 4 friends in one car": transport "driving their own car"; ask only which city they're driving from.
-  - "Hunza for 3": ask how they're getting there and from which city.{fixed}"""
+  - "Istanbul for two": transport "flying, then taxis and public transport"; getting_there asks only which city
+    they fly from.
+  - "Murree, 4 friends in one car": transport "driving their own car", own_car true, cars 1; getting_there asks
+    only which city they're driving from.
+  - "Hunza for 3": getting_there asks how they're getting there and from which city.
+- extra_questions: up to {max_extra} questions of your own, only once the destination is known, about who's going
+  or special needs, and only when the conversation hints at it (kids, a parent, a wheelchair). Ask about nothing
+  else: getting there has its own question, and the planner picks where to stay and what to do itself, so never
+  ask about accommodation, activities or "any preferences?". Never ask about anything the user already said.
+  Leave it empty when you have what you need.{fixed}"""
 
 # Used when the model leaves out a question for something that failed its check.
 FALLBACK_QUESTIONS: dict[CheckedField, str] = {
@@ -71,6 +84,7 @@ FALLBACK_QUESTIONS: dict[CheckedField, str] = {
     "dates": "When are you going, and for how many days?",
     "travelers": "How many people are traveling, including you?",
     "budget": "What's your total budget in {currency}? If you're not sure, I'll plan for the minimum the trip needs.",
+    "getting_there": "Which city are you starting from, and how are you getting there?",
     "journey": "Could you add a few days, or get there a faster way?",  # after a reason with the hours
 }
 
@@ -80,7 +94,16 @@ JOURNEY_PROMPT = """From the web search results, how long does the journey {rout
 Use only results about travelling that way: for a trip by road, ignore flight times and air distances.
 A whole trip's length ("a 7-day road trip") is not the journey time. Calculators leave out stops and slow
 roads, so when a result says how long the drive or ride actually took, prefer it. hours is 0 if the results
-don't say. source_url is the URL of the result you used."""
+don't say. source_url is the URL of the result you used.
+For a trip by road, km is the road distance one way, for the route the hours are for (a motorway and an old road
+differ): never a straight-line or air distance, or the length of one road on the way. km is 0 if the results don't
+say, or the trip isn't by road. km_source_url is the URL of the result the km come from."""
+
+FUEL_PRICE_PROMPT = """From the web search results, what does a litre of petrol cost at the pump in {place} now, in
+{currency}? Prices change often and the results mix old and new ones: use the latest price, by the date it applies
+from (today is {today}). A price without a date counts only when no result gives a dated one. Convert other
+currencies at a rough current rate. date is the day the price applies from. source_url is the URL of the result
+you used."""
 
 RESEARCH_PROMPT = """You turn web search results into short findings for planning a trip. Amounts are in
 {currency}; convert other currencies at a rough current rate.
@@ -88,7 +111,17 @@ Each finding: its topic, the place or thing it's about, what the source says (a 
 e.g. "PKR 8,000-12,000 a night for a double room", or a fact such as "Babusar Pass is closed in winter"),
 and the URL of the result it comes from.
 Use only what the results say: never invent a price or a URL. Skip results that are vague or about another
-place. At most 15 findings, the most useful for planning first."""
+place, rate tables from fare calculators that list every town alike, and prices that can't be real there (a taxi
+ride for less than the petrol it burns). At most 15 findings, the most useful for planning first."""
+
+# ---- Hotels (what travelers say about the ones offered) ----
+
+REVIEWS_PROMPT = """From the web search results, sum up what guests say about each hotel in the list, in one short
+line: the main good points, then the main complaints (e.g. "Quiet rooms, great breakfast, 5 minutes from Hagia
+Sophia; small rooms, slow wifi"). When guests mention no complaints, leave that part out.
+Use only guests' opinions of that hotel (check its name and city): a list of its rooms and facilities, or the hotel's
+own advertising, is not a review. Never invent. source_url is the URL of the result about that hotel you used most.
+Leave out a hotel the results have no guest opinions of."""
 
 # ---- Flights (the search needs airport codes) ----
 
@@ -102,6 +135,11 @@ BASE_RULES = """You are a practical, budget-conscious travel planner.
 - All costs are estimates for the WHOLE group, in {currency}.
 - The budget covers accommodation, food, activities and local transport, plus the journey there and back
   when the group goes by road or train. It does NOT cover flights, so never list a flight as an item.
+- When how the group gets there isn't given, leave out the journey there and back (no flight, no airport or
+  bus-station transfer), and get around there by taxi or public transport.
+- Price what the group will really spend. 0 is only for what costs nothing, like a walk or a viewpoint without a
+  ticket. Shopping is never free: leave it out unless the traveler asks for it, and then list it as a shopping
+  allowance with an amount.
 - Follow the traveler's preferences and requests when given.
 - Prefer real, well-known places and neighbourhoods. Keep text short.
 - When research from the web is given, prefer its places and prices. If a price comes from a finding, set
@@ -120,13 +158,19 @@ DAYS_PROMPT = BASE_RULES + """
 Fill in each day of an already-planned trip. Return exactly {days} days, using the day
 numbers and themes given.
 Each day: 2-4 activities matching the theme, the day's meals (breakfast, lunch, dinner)
-as food items, and local transport where needed.
+as food items, and local transport where needed. Where they stay is priced already: never list it as an item.
 Match transport to how the group travels: with their own car, plan fuel and parking instead of taxis.
 When they go by road or train, the journey there and home are transport items on the travel days in the
 themes (for a short journey, the start of day 1 and the end of the last day), priced for the whole group
-(fuel for each car, or a ticket for each person). A travel day holds only the journey, meals and short stops.
+(fuel for each car, or a ticket for each person), unless the drive is priced already. A travel day holds only the
+journey, meals and short stops.
 When their flight is given, plan the first day from when it lands, with a taxi or transfer from the airport.
-The day-by-day items must total about {spend:g} {currency} or less (the rest pays for the stay)."""
+{spend_rule}"""
+
+# The last line of DAYS_PROMPT: what the days may cost. A budget the model guessed is no limit: the plan is then the
+# cheapest realistic one, and its total is the minimum the trip needs.
+DAYS_SPEND_LIMIT = "The day-by-day items must total about {spend:g} {currency} or less (the rest pays for {fixed})."
+DAYS_SPEND_MINIMUM = "Choose the cheapest realistic options, each priced at what it really costs there."
 
 REDO_DAYS_PROMPT = BASE_RULES + """
 Change day(s) {numbers} of an already-planned trip as the traveler asks, and return only those days, with their
@@ -138,6 +182,8 @@ REBALANCE_PROMPT = BASE_RULES + """
 Adjust an already-planned trip. It costs {total:g} {currency} and should cost about {target:g} {currency}.
 {direction}
 Make the smallest changes that get there: a few items or the place to stay, not everything.{keep_hotel}
+To change what an item costs, change what it is (a cheaper or nicer restaurant, a free sight instead of a paid one):
+never the same item at a new price. Keep the prices that come from research.
 Keep the same {days} days with their day numbers and themes, and the journey there and back.
 Return where to stay and every day in full, each item priced for the whole group."""
 
@@ -175,12 +221,19 @@ def transcript(messages: list[AnyMessage]) -> str:
     return "\n".join(f"{'User' if isinstance(m, HumanMessage) else 'Agent'}: {m.content}" for m in messages)
 
 
+def current_trip_messages(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """The messages about the trip being worked out now: from the user's last "New trip" on."""
+    starts = [index for index, message in enumerate(messages) if message.additional_kwargs.get("new_trip")]
+    return messages[starts[-1]:] if starts else messages
+
+
 def recent_conversation(state: TripState) -> str:
-    """The latest messages, after the trip as last planned when there is one. Without it, the model
-    re-reads every value each turn and can change ones the user didn't ("end of November" moved)."""
-    messages = state["messages"]
+    """The latest messages since "New trip", after the trip as last planned when there is one. Without
+    it, the model re-reads every value each turn and can change ones the user didn't ("end of November"
+    moved)."""
+    messages = current_trip_messages(state["messages"])
     recent = transcript(messages[-RECENT_MESSAGES:])
-    if "trip" not in state:
+    if not state.get("trip"):
         return recent
     trip = state["trip"]
     summary = describe_trip(trip)
@@ -212,6 +265,12 @@ def describe_trip(trip: TripRequest, previous: BudgetBreakdown | None = None) ->
     if trip.transport:
         journey = f" (about {trip.journey_hours:.0f} hours each way)" if trip.journey_hours else ""
         lines.append(f"Getting there and around: {trip.transport}{journey}")
+    else:
+        # Said outright for this trip: with only the general rule, the days got a taxi to the airport for a flight
+        # nobody mentioned (Skardu, from Lahore, no way of travel given).
+        lines.append(
+            "Getting there: not given, so the plan leaves out the journey there and back (no flights, no airport transfers)"
+        )
     if trip.preferences:
         lines.append(f"Preferences: {trip.preferences}")
     if previous:
@@ -238,3 +297,15 @@ def describe_flight(flight: FlightOption | None) -> str:
     if not flight:
         return ""
     return f"\nTheir flight there lands at {flight.arrives} (local time); the flight home is on the last day."
+
+
+def describe_drive(drive: Drive | None, currency: str) -> str:
+    """The drive there and back when it's priced already, and the petrol price for driving around there."""
+    if not drive:
+        return ""
+    cars = f"their {drive.cars} cars" if drive.cars > 1 else "their car"
+    return (
+        f"\nThe drive there and back in {cars} is priced already ({drive.cost:g} {currency} of petrol for "
+        f"{drive.km:g} km each way): never list it as an item. Petrol costs {drive.price_per_litre:g} {currency} a "
+        f"litre and a car does about {drive.km_per_litre:g} km on a litre: price driving around there from that."
+    )

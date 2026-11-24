@@ -61,7 +61,7 @@ The agent lives in the `backend/app/agent/` package. After Phase 8, `graph.py` h
 
 - `graph.py`: the map. The flow diagram, the three routing decisions (`next_step_after_request`, `next_step_after_review`, `next_step_after_costs`) and `build_graph()`. About 100 lines.
 - `intake.py`: `understand_request` (read_with_model → check_trip → build_questions → classify_change) and `ask_questions`.
-- `search.py`: everything that goes to the web. `look_up_journey_time()` for understand_request; the `research_trip`, `find_hotels` and `find_flights` nodes.
+- `search.py`: everything that goes to the web. `look_up_journey_time()` for understand_request; the `research_trip`, `find_hotels`, `find_flights` and `find_fuel_price` nodes.
 - `planning.py`: `outline_trip`, `review_outline`, `plan_days`, `replan_days`, and the helpers they share (`with_real_source()`, `previous_pick_or_first()`, `users_pick()`, `stay_from_hotel()`).
 - `costs.py`: `add_up_costs`, `rebalance_costs`, `send_plan`, and `spending_gap()` / `fit_score()`.
 - `state.py`: `TripState`, grouped by who sets each key. New state keys go here.
@@ -73,7 +73,7 @@ Naming: nodes are verb phrases named after their functions (`graph.add_node(plan
 Rules for later phases:
 
 - A new step is a node function in the file for its stage (a new search goes in `search.py`), wired in `build_graph()`, with a label in `STEP_LABELS` if it should show in the activity panel.
-- External services get a thin client in `tools/` (Tavily, hotels, flights, Pinecone); the node calls it and turns the result into state.
+- External services get a thin client in `tools/` (Tavily, hotels, flights); the node calls it and turns the result into state.
 - Steps that run in parallel each write their own state key (or a key with a reducer), and catch their own failures so the plan is still made.
 
 ## The agent's own questions (done, before Phase 6)
@@ -83,6 +83,8 @@ Rules for later phases:
 - The trip has a `transport` value ("driving their own car from Lahore"). With road or train travel, the journey there and back is a transport item on the first and last day (fuel for each car, or tickets), so it counts in the budget. Flights still don't.
 
 **Outcome:** "4 friends going to Murree next weekend in one car, budget 60,000" asks only which city they're driving from; the plan includes fuel both ways. "Istanbul for two…" plans straight away.
+
+(Changed in the refinement "Real fuel costs and getting there" below: where they start and how they travel is now a required question Python asks, and the drive is priced in Python.)
 
 ## Phase 6 — Smarter planning
 
@@ -160,34 +162,77 @@ Provider: SerpApi (Google Hotels and Google Flights) for both, with one key (`SE
 
 **Outcome:** Stay and flight costs come from real offers, with links. Tested on Istanbul for two from Lahore (3 hotels from PKR 16,007 a night, flights from PKR 350,222 return for 2; the picked hotel and flight in the plan, kept through rebalance and "make it cheaper") and Murree by car (hotels for 2 rooms, no flight search). Testing used 4 SerpApi searches.
 
-## Phase 9 — Traveler reviews (Pinecone)
+## Phase 9 — Better hotel picks with traveler reviews (done)
 
-### Build 9.1: Load reviews
+Reviews are folded into `find_hotels`, where hotels are picked: no new node, no new state key, no new service. The
+first plan (a public reviews dataset in Pinecone) was dropped: those datasets cover the US and Europe, not the trips
+planned here (Skardu, Murree, Hunza, Istanbul), and reviews only matter for picking the hotel.
 
-- Load a public reviews dataset: split it into chunks, embed them, and store them in Pinecone, one namespace per city.
+### Build 9.1: Only well-rated hotels (done)
 
-### Build 9.2: Search reviews
+- The Google Hotels search asks only for hotels rated 4.0 or more (`rating=8`), then Python ranks them for the budget as before (`pick_best_hotels()`). One search, never a second one: Istanbul gave 20 with prices, Skardu 15.
+- The same response has Google's location rating and the places near each hotel ("Basilica Cistern (5 min walking)"). Airports are left out: Google lists Islamabad's, 13 hours away, for every Skardu hotel.
 
-- A tool that finds and ranks the reviews most relevant to a question.
-- Code: `tools/reviews.py`; a reviews step that runs as one more parallel branch.
+### Build 9.2: What travelers say (done)
 
-### Build 9.3: Show them
+- `with_reviews()`: one Tavily search per hotel offered ("{hotel} {city} hotel reviews"), all at once; the model sums up each hotel's guest opinions in one line, the good points then the complaints, with the link it used. Python keeps a summary only when its link is one of the results. A list of facilities or the hotel's own advertising doesn't count, so a hotel with no guest opinions online gets no summary.
+- On Gemini (Groq fallback): the results are ~3,000 tokens, and Groq's free limit of 8,000 tokens a minute already goes to reading the request, the journey time and the airport codes. Over the limit Groq waited ~25 s; Gemini took 1.4–2.4 s.
+- It runs inside `find_hotels`, alongside `research_trip`, so the outline doesn't wait longer.
 
-- "What travelers say" on stays and activities, with sources. Only places in the dataset have reviews.
+### Build 9.3: Show them (done)
 
-**Outcome:** Recommendations backed by what real travelers said.
+- `HotelNotes` shows "Travelers say: … · source" and "Near …" under each hotel in the outline card and on the stay in the plan; the location rating is next to the Google rating, and in the plan's stay text.
 
-## Phase 10 — PDF export
+**Outcome:** The hotels offered are well rated, and the user picks one knowing what guests say and what's near it. A new plan still uses 1 SerpApi search for hotels, plus 3 Tavily searches (8–10 in all) and 1 Gemini call. Tested on Istanbul (summaries for all 3, from Booking.com, TripAdvisor and Trip.com) and Skardu (1 of 3: the others have no guest opinions online).
 
-### Build 10.1: Print layout
+## Phase 10 — PDF export (done)
 
-- A clean layout of the plan for paper.
+The browser's own print to PDF (the user's decision): no PDF library and no second copy of the plan layout to keep in
+sync; links stay clickable and every name prints as on screen ("İmagine İstanbul", "Karaköy").
 
-### Build 10.2: Download PDF
+### Build 10.1: Print layout (done)
 
-- A "Download PDF" button on the plan.
+- `@media print` in `globals.css`: only the plan being printed (PlanView marks it with `data-printing`; every element that isn't it, inside it or around it is hidden); light colors whatever the theme; the budget bars printed; cards with a thin border; a card, so a whole day, never splits across pages; 14 mm margins; budget and stay side by side.
+- Printing the page any other way (Ctrl+P) prints it as before.
 
-**Outcome:** The user can save or share the plan as a PDF.
+### Build 10.2: Download PDF (done)
+
+- A "Download PDF" button next to the plan's title opens the print dialog, where the user picks "Save as PDF". While printing, the page title is "Skardu trip 2026-11-20", the PDF's suggested file name; `afterprint` puts the title back and removes the mark.
+
+**Outcome:** The user can save or share a plan as a PDF. Tested on Skardu (5 pages: overview with budget and stay, then a page per day) and Istanbul with its flight (6 pages), both from the dark theme.
+
+## Refinements (after Phase 10)
+
+### Stop and New trip (done)
+
+- **Stop:** while the agent works or waits for answers (questions or the outline), the send button is a Stop button. The browser ends the turn at once (the request is aborted); the server notices the disconnect, lets the step it's on finish and runs nothing after it. The conversation is kept, so the next message carries on with what the agent knows ("make it 6 days" after stopping a Hunza plan). The agent still asks again for anything missing (the user's decision).
+- **New trip** works at any time (stopping the agent first) and now starts a fresh trip in the **same conversation** (same `thread_id`), below a "New trip" line; earlier trips stay on screen and saved. The next message is sent with `new_trip`: the backend marks it, clears `trip`, `day_plans` and `cost_breakdown`, and the agent reads only messages from it on. Before, New trip cleared the screen and started a new thread.
+
+**Outcome:** The user can stop the agent mid-way, and start over without losing the conversation. Tested through the API (in memory) and in headless Chrome; after a finished Skardu plan, "Let's do Lahore instead" keeps Skardu's dates, travelers and budget, but after New trip asks for them.
+
+### Real fuel costs and getting there (done)
+
+The user's Murree plan had made-up costs: fuel "PKR 1,250 a leg from Islamabad" (they never said they drove, or from where), a
+taxi at PKR 200 (from a fare-calculator page quoting PKR 3.70 a km) and meals cut twice to fit the model's own guess of the budget.
+
+- **Getting there is a required question** (`getting_there`), asked by Python with the others whenever where they start or how
+  they travel is unknown. Asked until the user answers its card once: a blank or "not sure" plans without the journey (the reply
+  says so). A card the user moves past with a new message doesn't count (`fields_answered_since_last_plan()`). The model no
+  longer assumes a car within driving distance; its own extra questions are only about who's going and special needs.
+- **The drive is priced in Python** (`price_drive()` in `budget.py`): road km both ways ÷ 12 km a litre × today's petrol price ×
+  cars (as the user says, else one per 5 travelers). The km comes from the existing journey lookup (same search, now "distance km
+  driving time"); the price from the new `find_fuel_price` node, in parallel with the other searches: one recent Tavily search,
+  Gemini reads out the latest dated price, Python checks the link. The `Drive` is its own budget line and a "Getting there" card
+  with both sources; the planner never lists it, and gets the petrol price for driving around there.
+- **A budget the model guessed is no limit:** `spending_range` has no highest (None), so the plan isn't squeezed to fit the guess;
+  the days are "the cheapest realistic options", and `send_plan` makes the plan's own total the budget ("the minimum this trip
+  needs"). "Make it cheaper" still caps it at 85% of the plan.
+- **Prompts:** rebalancing changes what an item is, never the same item at a new price, and keeps researched prices; research
+  skips fare-calculator rate tables and prices that can't be real; the stay is never a day item.
+
+**Outcome:** Lahore → Murree by car: 449 km each way, PKR 377.91 a litre (geo.tv, Oct 31) → PKR 28,280 for the drive, in the
+budget and its own card; Islamabad → Murree: 64 km → PKR 4,044 (the old plan said 2,500). Skipping the question plans without
+the journey; "make it cheaper" swapped the paid chairlift for free walks and kept the drive.
 
 ## Not included
 

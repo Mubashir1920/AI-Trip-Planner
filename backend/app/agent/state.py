@@ -11,6 +11,7 @@ from app.schemas import (
     Change,
     Currency,
     DayPlan,
+    Drive,
     FlightOption,
     HotelOption,
     JourneyTime,
@@ -27,11 +28,11 @@ class TripState(TypedDict, total=False):
     trip_details: TripDetails  # values the user set in the Trip details panel
     currency: Currency  # the app-wide currency setting
 
-    # -- Set by understand_request --
-    trip: TripRequest  # once everything required is known and valid
+    # -- Set by understand_request (trip, day_plans and cost_breakdown are cleared by "New trip") --
+    trip: TripRequest | None  # once everything required is known and valid
     change_type: Change  # how much of an existing plan to redo: "new", "days", "cheaper" or "budget"
     days_to_change: list[int]  # the day numbers to redo when change_type is "days"
-    spending_range: tuple[float, float]  # what the plan may cost, lowest to highest
+    spending_range: tuple[float, float | None]  # what the plan may cost, lowest to highest (None: no highest)
     journey_time: JourneyTime  # the travel time looked up on the web, for journey_route
     journey_route: str  # e.g. "lahore to skardu by road"; a new route gets a new lookup
 
@@ -42,12 +43,14 @@ class TripState(TypedDict, total=False):
     hotels_searched_for: str
     flight_options: list[FlightOption]  # live offers when the group flies
     flights_searched_for: str
+    drive: Drive | None  # the drive there and back in their own car, priced from today's petrol price
+    fuel_searched_for: str
 
     # -- Set while planning --
     overview: TripOverview  # the outline: summary, where to stay, a theme per day, tips
     picked_hotel: HotelOption | None  # the stay at its live price (the first offer, or the user's pick)
     picked_flight: FlightOption | None  # shown apart from the budget
     outline_change_request: str  # what the user wants changed in the outline ("" = approved)
-    day_plans: list[DayPlan]  # each day's activities, meals and transport
-    cost_breakdown: BudgetBreakdown  # the plan's costs, added up in Python
+    day_plans: list[DayPlan] | None  # each day's activities, meals and transport
+    cost_breakdown: BudgetBreakdown | None  # the plan's costs, added up in Python
     rebalance_count: int  # rebalance passes for the current plan; understand_request resets it to 0

@@ -1,9 +1,10 @@
-export function money(amount: number, currency: string) {
+/** An amount in whole units, or with up to `decimals` decimals (a petrol price: "PKR 377.91"). */
+export function money(amount: number, currency: string, decimals = 0) {
   return new Intl.NumberFormat(undefined, {
     style: "currency",
     currency,
     minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
+    maximumFractionDigits: decimals,
   }).format(amount);
 }
 

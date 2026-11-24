@@ -9,6 +9,7 @@ Then it asks (ask_questions pauses the graph for the answers), answers without r
 hands the trip to the planning steps."""
 
 from datetime import date
+from math import ceil
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -16,7 +17,14 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from app.agent.common import announce, ask_llm, new_message_id
-from app.agent.prompts import FALLBACK_QUESTIONS, INTAKE_PROMPT, calendar_text, describe_fixed_details, recent_conversation
+from app.agent.prompts import (
+    FALLBACK_QUESTIONS,
+    INTAKE_PROMPT,
+    calendar_text,
+    current_trip_messages,
+    describe_fixed_details,
+    recent_conversation,
+)
 from app.agent.search import look_up_journey_time
 from app.agent.state import TripState
 from app.schemas import (
@@ -44,6 +52,9 @@ MIN_HOURS_THERE = 6
 # A plan should use 80-100% of the budget; "make it cheaper" must cost at most 85% of the current plan.
 MIN_BUDGET_USE = 0.8
 MAX_SHARE_WHEN_CHEAPER = 0.85
+
+# A group driving its own cars fills one car per this many travelers, unless the user says how many.
+TRAVELERS_PER_CAR = 5
 
 # TripRequest validation errors, by the question that fixes them. Model-level errors are about dates.
 QUESTION_FOR_FIELD: dict[str, CheckedField] = {
@@ -111,12 +122,21 @@ def choose_budget(
     return 0, False  # not asked for this trip yet: ask before estimating
 
 
+def cars_driven(reading: Intake, travelers: int) -> int:
+    """How many cars the group drives there: as many as the user said, else one per TRAVELERS_PER_CAR
+    travelers; 0 when they don't drive their own car."""
+    if not reading.own_car:
+        return 0
+    return min(reading.cars, travelers) if reading.cars > 0 else ceil(travelers / TRAVELERS_PER_CAR)
+
+
 def check_trip(
     reading: Intake,
     trip_details: TripDetails,
     currency: Currency,
     today: date,
     asked_fields: set[str],
+    answered_fields: set[str],
     previous_trip: TripRequest | None,
     journey_time: JourneyTime | None,
 ) -> tuple[TripRequest | None, dict[CheckedField, str]]:
@@ -129,13 +149,17 @@ def check_trip(
     end = trip_details.end_date or parse_date(reading.end_date)
     travelers = trip_details.travelers or reading.travelers
     budget, budget_is_estimate = choose_budget(reading, trip_details, destination, "budget" in asked_fields, previous_trip)
+    origin, transport = reading.origin.strip()[:100], reading.transport.strip()[:300]
+    planned_here = previous_trip is not None and previous_trip.destination.lower() == destination.lower()
 
-    # Anything required still missing: ask for it.
+    # Anything required still missing: ask for it. Getting there is asked until the user answers it once:
+    # when they skip it in the card (now, or before the plan already made here), the plan leaves the journey out.
     has_value: dict[CheckedField, bool] = {
         "destination": bool(destination),
         "dates": bool(start and end),
         "travelers": travelers >= 1,
         "budget": budget > 0,
+        "getting_there": bool(origin and transport) or "getting_there" in answered_fields or planned_here,
     }
     missing = {field: "" for field, known in has_value.items() if not known}
     if missing:
@@ -151,10 +175,13 @@ def check_trip(
                 "travelers": travelers,
                 "budget": budget,
                 "currency": currency,
-                "origin": reading.origin.strip()[:100],
-                "transport": reading.transport[:300],
+                "origin": origin,
+                "transport": transport,
                 "journey_hours": journey_time.hours if journey_time else max(reading.journey_hours, 0),
                 "journey_source": journey_time.source_url if journey_time else "",
+                "journey_km": journey_time.km if journey_time else 0,
+                "journey_km_source": journey_time.km_source_url if journey_time else "",
+                "cars": cars_driven(reading, travelers),
                 "preferences": reading.preferences[:500],
                 "budget_is_estimate": budget_is_estimate,
                 "spend_less": reading.spend_less,
@@ -172,11 +199,7 @@ def check_trip(
     # plan for this destination and length was made, the user has decided, and planning gives the
     # journey its own days.
     hours_there = trip.days * HOURS_PER_DAY - 2 * trip.journey_hours
-    planned_at_this_length = (
-        previous_trip is not None
-        and previous_trip.destination.lower() == trip.destination.lower()
-        and previous_trip.days == trip.days
-    )
+    planned_at_this_length = planned_here and previous_trip.days == trip.days
     if hours_there < MIN_HOURS_THERE and not ("journey" in asked_fields or planned_at_this_length):
         days_text = f"{trip.days} day{'s' if trip.days > 1 else ''}"
         if trip.journey_source:  # looked up on the web, so the hours can be quoted
@@ -202,6 +225,18 @@ def fields_asked_since_last_plan(messages: list[AnyMessage]) -> set[str]:
     return asked_fields
 
 
+def fields_answered_since_last_plan(messages: list[AnyMessage]) -> set[str]:
+    """The fields of the question cards the user answered about the trip being worked out now (an answer
+    can be blank). A card the user moved past with a new message wasn't answered."""
+    answered_fields: set[str] = set()
+    for message, reply in zip(messages, messages[1:]):
+        if isinstance(message, AIMessage) and "plan" in message.additional_kwargs:
+            answered_fields = set()  # questions before the last plan were about an earlier trip
+        elif message.additional_kwargs.get("questions") and "answers" in reply.additional_kwargs:
+            answered_fields.update(question["field"] for question in message.additional_kwargs["questions"])
+    return answered_fields
+
+
 def build_questions(
     problems: dict[CheckedField, str],
     reading: Intake,
@@ -217,7 +252,7 @@ def build_questions(
         text = model_wording.get(field) or FALLBACK_QUESTIONS[field].format(currency=currency)
         questions.append(Question(field=field, text=f"{reason.rstrip('.')}. {text}" if reason else text))
 
-    # Then the model's own questions (how they travel, from where), capped.
+    # Then the model's own questions (who's going, special needs), capped.
     if may_add_own_questions:
         own_questions = [text.strip() for text in reading.extra_questions if text.strip()]
         for number, text in enumerate(own_questions[:MAX_EXTRA_QUESTIONS], start=1):
@@ -230,15 +265,26 @@ def build_questions(
 
 def is_same_trip(a: TripRequest | None, b: TripRequest, ignore: tuple[str, ...] = ()) -> bool:
     # These are the model's reading of the chat, redone each turn, so only the hard values count.
-    model_readings = {"origin", "transport", "journey_hours", "journey_source", "preferences", "spend_less", *ignore}
+    model_readings = {
+        "origin",
+        "transport",
+        "journey_hours",
+        "journey_source",
+        "journey_km",
+        "journey_km_source",
+        "cars",
+        "preferences",
+        "spend_less",
+        *ignore,
+    }
     return a is not None and a.model_dump(exclude=model_readings) == b.model_dump(exclude=model_readings)
 
 
 def classify_change(reading: Intake, trip: TripRequest, state: TripState) -> Change:
     """The model's reading of the change, checked against what actually changed in the trip."""
     previous_trip = state.get("trip")
-    if "day_plans" not in state:
-        return "new"  # nothing planned yet
+    if not state.get("day_plans"):
+        return "new"  # nothing planned yet (or since "New trip")
 
     # "Swap day 3": only when those days exist and nothing else about the trip changed.
     if reading.change == "days":
@@ -254,13 +300,15 @@ def classify_change(reading: Intake, trip: TripRequest, state: TripState) -> Cha
 
 def spending_range_for(
     trip: TripRequest, change_type: Change, asked_cheaper: bool, current_costs: BudgetBreakdown | None
-) -> tuple[float, float]:
-    """What the plan may cost, lowest to highest. A new plan or budget should use most of the budget,
-    unless the budget is only a ceiling; a request to spend less must come in clearly under the
-    current plan, even with other changes; and changing some days never upgrades the rest."""
-    max_spend = trip.budget
+) -> tuple[float, float | None]:
+    """What the plan may cost, lowest to highest (None: no highest). A new plan or budget should use most
+    of the budget, unless the budget is only a ceiling; a budget the model guessed is no limit, since the
+    plan's own total is then the minimum the trip needs; a request to spend less must come in clearly
+    under the current plan, even with other changes; and changing some days never upgrades the rest."""
+    max_spend = None if trip.budget_is_estimate else trip.budget
     if asked_cheaper and current_costs:
-        max_spend = min(max_spend, current_costs.total * MAX_SHARE_WHEN_CHEAPER)
+        cheaper = current_costs.total * MAX_SHARE_WHEN_CHEAPER
+        max_spend = cheaper if max_spend is None else min(max_spend, cheaper)
     should_fill_budget = change_type in ("new", "budget") and not (trip.budget_is_estimate or trip.spend_less)
     min_spend = trip.budget * MIN_BUDGET_USE if should_fill_budget else 0.0
     return min_spend, max_spend
@@ -275,7 +323,9 @@ def understand_request(state: TripState, config: RunnableConfig) -> TripState:
     currency = state.get("currency", "PKR")
     # The user's date, sent by /api/chat with each run; the server's date when it's missing.
     today = parse_date(config["configurable"].get("today", "")) or date.today()
-    asked_fields = fields_asked_since_last_plan(state["messages"])
+    trip_messages = current_trip_messages(state["messages"])
+    asked_fields = fields_asked_since_last_plan(trip_messages)
+    answered_fields = fields_answered_since_last_plan(trip_messages)
 
     # 1. The model reads the conversation.
     reading = read_with_model(state, trip_details, currency, today)
@@ -286,7 +336,14 @@ def understand_request(state: TripState, config: RunnableConfig) -> TripState:
 
     # 2. Python checks the trip.
     trip, problems = check_trip(
-        reading, trip_details, currency, today, asked_fields, state.get("trip"), journey_update.get("journey_time")
+        reading,
+        trip_details,
+        currency,
+        today,
+        asked_fields,
+        answered_fields,
+        state.get("trip"),
+        journey_update.get("journey_time"),
     )
 
     # 3. Questions: one per problem, plus the model's own (only on the way to a plan, one round per trip).
@@ -306,7 +363,7 @@ def understand_request(state: TripState, config: RunnableConfig) -> TripState:
     if (
         reading.action == "reply"
         and reading.reply.strip()
-        and "cost_breakdown" in state
+        and state.get("cost_breakdown")
         and is_same_trip(state.get("trip"), trip)
     ):
         return {"messages": [AIMessage(reading.reply, id=new_message_id())], **journey_update}

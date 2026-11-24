@@ -9,8 +9,9 @@ MAX_TRIP_DAYS = 30
 
 Currency = Literal["USD", "EUR", "GBP", "PKR", "AED", "SAR", "INR", "TRY", "JPY"]
 
-# What the agent must know before it can plan; it always asks about each one that's unknown.
-RequiredField = Literal["destination", "dates", "travelers", "budget"]
+# What the agent must know before it can plan; it asks about each one that's unknown. Getting there
+# (where they start, how they travel) is asked once a trip: a skipped answer plans without the journey.
+RequiredField = Literal["destination", "dates", "travelers", "budget", "getting_there"]
 # What Python checks before planning, and asks about when the check fails: the required values,
 # and a journey that leaves time at the destination.
 CheckedField = RequiredField | Literal["journey"]
@@ -33,6 +34,9 @@ class TripRequest(BaseModel):
     transport: str = Field(default="", max_length=300)  # how the group gets there and around, from where
     journey_hours: float = 0  # one way, door to door; 0 when unknown
     journey_source: str = ""  # the web page journey_hours comes from; "" when it's the model's estimate
+    journey_km: float = 0  # by road, one way; 0 when unknown or not by road
+    journey_km_source: str = ""  # the web page journey_km comes from
+    cars: int = Field(default=0, ge=0, le=20)  # cars the group drives there; 0 when not their own car
     preferences: str = Field(default="", max_length=500)  # interests, pace, needs, requests from the chat
     budget_is_estimate: bool = False  # True when the agent assumed the minimum budget
     spend_less: bool = False  # True when the user asked to spend less: the budget is only a ceiling
@@ -76,6 +80,7 @@ class ChatRequest(BaseModel):
     message: str = Field(default="", max_length=2000)
     answers: dict[str, str] | None = None  # answers to the agent's questions, by Question.field
     retry: bool = False  # re-run the step that failed (sent with the turn, in case it wasn't saved)
+    new_trip: bool = False  # the first message after "New trip": the agent forgets the trip so far
     details: TripDetails = Field(default_factory=TripDetails)
     currency: Currency = "PKR"  # the app-wide currency setting
     today: date | None = None  # the user's local date, for "tomorrow" and past-date checks
@@ -111,6 +116,8 @@ class Intake(BaseModel):
     journey_hours: float = Field(
         description="Hours from where they start to the destination, one way, door to door. 0 if not known yet"
     )
+    own_car: bool = Field(description="True when the group drives there in their own car (or one they rent and drive)")
+    cars: int = Field(description='How many cars they drive there, when the user says ("4 friends in one car" is 1). 0 if not said')
     budget: float = Field(
         description="Total budget for the whole group, in the trip currency. 0 if not known yet"
     )
@@ -131,7 +138,7 @@ class Intake(BaseModel):
     days_to_change: list[int] = Field(description='The day numbers to redo when change is "days", otherwise []')
     reply: str = Field(description='Your answer when action is "reply", otherwise ""')
     questions: list[RequiredQuestion] = Field(
-        description="One question for each of destination, dates, travelers and budget that is still unknown"
+        description="One question for each of destination, dates, travelers, budget and getting_there that is still unknown"
     )
     extra_questions: list[str] = Field(
         description="Your own questions about what would change the plan and you can't tell yet. [] if none"
@@ -139,10 +146,26 @@ class Intake(BaseModel):
 
 
 class JourneyTime(BaseModel):
-    """Output of the journey lookup: how long getting there takes, from web search results."""
+    """Output of the journey lookup: how long getting there takes and, by road, how far it is, from web
+    search results. The km defaults keep journeys saved before they were looked up loadable."""
 
     hours: float = Field(description="One way, door to door, as the results give it. 0 if they don't say")
     source_url: str = Field(description='The URL of the result the hours come from. "" if none')
+    km: float = Field(
+        default=0,
+        description="The road distance one way in km, for the route the hours are for. 0 if the results don't say",
+    )
+    km_source_url: str = Field(default="", description='The URL of the result the km come from. "" if none')
+
+
+class FuelPrice(BaseModel):
+    """Output of the petrol price lookup, from web search results."""
+
+    price_per_litre: float = Field(
+        description="What a litre of petrol costs at the pump, in the trip currency. 0 if the results don't say"
+    )
+    date: str = Field(description='The day that price applies from, YYYY-MM-DD. "" if the result gives no date')
+    source_url: str = Field(description='The URL of the result the price comes from. "" if none')
 
 
 class Finding(BaseModel):
@@ -159,6 +182,21 @@ class Research(BaseModel):
     """Output of the research node: what the web says about the trip, with sources."""
 
     findings: list[Finding]
+
+
+class HotelReview(BaseModel):
+    hotel: int = Field(description="The hotel's number in the list")
+    summary: str = Field(
+        description='What travelers say, the good points then the complaints, e.g. "Quiet rooms, great breakfast, '
+        '5 minutes from Hagia Sophia; small rooms, slow wifi". "" if the results have no reviews of it'
+    )
+    source_url: str = Field(description='The URL of the result the reviews come from. "" if none')
+
+
+class HotelReviews(BaseModel):
+    """Output of the hotel reviews step: what travelers say about each hotel offered, from web search results."""
+
+    reviews: list[HotelReview]
 
 
 # Plan pieces backed by research link to it (source_url). The "" default keeps plans saved before
@@ -194,7 +232,9 @@ class PlanItem(BaseModel):
     title: str = Field(description="Short name, e.g. 'Hagia Sophia' or 'Lunch at a local lokanta'")
     description: str = Field(description="One or two sentences: what it is and why it's worth it")
     estimated_cost: float = Field(
-        ge=0, description="Estimated cost for the WHOLE group, in the trip currency. 0 if free."
+        ge=0,
+        description="Estimated cost for the WHOLE group, in the trip currency. 0 only if it costs nothing "
+        "(a walk, a viewpoint without a ticket); shopping is never 0.",
     )
     source_url: str = Field(default="", description='The research link this price comes from; "" if it is your estimate')
 
@@ -236,6 +276,10 @@ class HotelOption(BaseModel):
     rooms: int  # rooms of two
     rating: float = 0  # Google rating out of 5; 0 when it has none
     reviews: int = 0
+    location_rating: float = 0  # Google's rating of where it is, out of 5; 0 when it has none
+    nearby: list[str] = []  # places near it, e.g. "Hagia Sophia (5 min walking)"
+    review_summary: str = ""  # what travelers say on the web; "" when no reviews were found
+    review_url: str = ""  # the page review_summary comes from
     link: str = ""  # the hotel's site, or its Google Hotels search
 
 
@@ -269,8 +313,24 @@ class Itinerary(BaseModel):
 # ---- Calculated in Python from the estimates (never by the LLM) ----
 
 
+class Drive(BaseModel):
+    """The drive there and back in the group's own car(s), worked out from the road distance and the petrol
+    price found on the web (price_drive() in budget.py)."""
+
+    km: float  # one way, by road
+    km_per_litre: float  # what a car is assumed to do
+    cars: int
+    litres: float  # there and back, all cars
+    price_per_litre: float  # petrol, trip currency
+    price_date: str  # the day the price applies from; "" when the source doesn't say
+    cost: float  # there and back, all cars, trip currency
+    km_source: str  # the web page the distance comes from
+    price_source: str  # the web page the petrol price comes from
+
+
 class BudgetBreakdown(BaseModel):
     accommodation: float
+    drive: float = 0  # the drive there and back (Drive.cost); 0 without one, and in plans made before it
     food: float
     activities: float
     transport: float
@@ -288,6 +348,7 @@ class TripPlan(BaseModel):
     budget: BudgetBreakdown
     hotel: HotelOption | None = None  # the picked hotel when the stay is a live price
     flight: FlightOption | None = None  # the picked flight; not part of the budget
+    drive: Drive | None = None  # the drive there and back when it's worked out from web prices
 
 
 class Question(BaseModel):
@@ -318,6 +379,7 @@ class ChatMessage(BaseModel):
     answers: dict[str, str] | None = None  # the user's answers to the questions (or outline) before it
     outline: TripOutline | None = None  # the outline the agent asks the user to check
     plan: TripPlan | None = None  # the agent's plan
+    new_trip: bool = False  # the user's first message after "New trip"; the agent starts afresh here
 
 
 class ChatThread(BaseModel):

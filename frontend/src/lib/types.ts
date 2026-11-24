@@ -18,6 +18,9 @@ export type TripRequest = {
   transport: string; // how the group gets there and around, from where
   journey_hours: number; // one way, door to door; 0 when unknown
   journey_source: string; // the web page journey_hours comes from; "" when it's an AI estimate
+  journey_km: number; // by road, one way; 0 when unknown or not by road
+  journey_km_source: string; // the web page journey_km comes from
+  cars: number; // cars the group drives there; 0 when not their own car
   preferences: string; // interests, pace, needs, requests from the chat
   budget_is_estimate: boolean; // true when the agent assumed the minimum budget
   spend_less: boolean; // true when the user asked to spend less: the budget is only a ceiling
@@ -62,6 +65,10 @@ export type HotelOption = {
   rooms: number; // rooms of two
   rating: number; // Google rating out of 5; 0 when it has none
   reviews: number;
+  location_rating: number; // Google's rating of where it is, out of 5; 0 when it has none
+  nearby: string[]; // places near it, e.g. "Hagia Sophia (5 min walking)"
+  review_summary: string; // what travelers say on the web; "" when no reviews were found
+  review_url: string; // the page review_summary comes from
   link: string; // the hotel's site, or its Google Hotels search
 };
 
@@ -93,9 +100,23 @@ export type Itinerary = {
   tips: string[];
 };
 
+/** The drive there and back in the group's own car(s), worked out in Python from the road distance and today's petrol price. */
+export type Drive = {
+  km: number; // one way, by road
+  km_per_litre: number; // what a car is assumed to do
+  cars: number;
+  litres: number; // there and back, all cars
+  price_per_litre: number; // petrol, trip currency
+  price_date: string; // YYYY-MM-DD the price applies from; "" when the source doesn't say
+  cost: number; // there and back, all cars, trip currency
+  km_source: string; // the web page the distance comes from
+  price_source: string; // the web page the petrol price comes from
+};
+
 /** Calculated by the backend in Python from the itinerary's estimates. */
 export type BudgetBreakdown = {
   accommodation: number;
+  drive: number; // the drive there and back (Drive.cost); 0 without one
   food: number;
   activities: number;
   transport: number;
@@ -110,13 +131,14 @@ export type TripPlan = {
   budget: BudgetBreakdown;
   hotel: HotelOption | null; // the picked hotel when the stay is a live price
   flight: FlightOption | null; // the picked flight; not part of the budget
+  drive: Drive | null; // the drive there and back when it's worked out from web prices
 };
 
 // ---- API: chat ----
 
 /**
  * A question from the agent. field is what the backend checks before planning ("destination",
- * "dates", "travelers", "budget", "journey"), or "extra-1", "extra-2"… for the agent's own questions.
+ * "dates", "travelers", "budget", "getting_there", "journey"), or "extra-1", "extra-2"… for the agent's own questions.
  */
 export type Question = { field: string; text: string };
 
@@ -137,6 +159,7 @@ export type ChatRequest = {
   message?: string;
   answers?: Answers; // answers to the agent's questions
   retry?: boolean; // re-run the step that failed (sent with the turn, in case it wasn't saved)
+  new_trip?: boolean; // the first message after "New trip": the agent forgets the trip so far
   details: TripDetails;
   currency: Currency; // the app-wide currency setting
   today?: string; // the user's local date (YYYY-MM-DD)
@@ -151,6 +174,7 @@ export type ChatMessage = {
   answers: Answers | null; // the user's answers to the questions (or outline) before it
   outline: TripOutline | null; // the outline the agent asks the user to check
   plan: TripPlan | null; // the agent's plan
+  new_trip: boolean; // the user's first message after "New trip"; the agent starts afresh here
 };
 
 /** A saved conversation, for restoring the chat after a page reload. */
@@ -200,13 +224,14 @@ export type TripDetailsErrors = Partial<Record<TripDetailsField, string>>;
 export type Theme = "light" | "dark";
 
 /** One turn of the chat as sent to the API (the rest of ChatRequest is added by Chat). */
-export type ChatTurn = Pick<ChatRequest, "message" | "answers" | "retry">;
+export type ChatTurn = Pick<ChatRequest, "message" | "answers" | "retry" | "new_trip">;
 
-/** Where the current turn is: drives the activity panel and the error with "Try again". */
+/** Where the current turn is: drives the activity panel, the error with "Try again", and the note after Stop. */
 export type ChatStatus =
   | { kind: "idle" }
   | { kind: "working"; steps: Step[] }
-  | { kind: "failed"; message: string; retry: ChatTurn };
+  | { kind: "failed"; message: string; retry: ChatTurn }
+  | { kind: "stopped" };
 
 /** Result of the backend health check shown in the footer. */
 export type HealthStatus = { kind: "loading" } | { kind: "ok"; health: Health } | { kind: "error" };

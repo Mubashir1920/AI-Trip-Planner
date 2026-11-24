@@ -2,6 +2,7 @@
 
 import { useId, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
+import HotelNotes from "@/components/HotelNotes";
 import SourceLink from "@/components/SourceLink";
 import { duration, flightTime, money, shortDate } from "@/lib/format";
 import type { Answers, Currency, FlightOption, HotelOption, TripOutline } from "@/lib/types";
@@ -55,7 +56,9 @@ export default function OutlineCard({
           {hotels.length > 0 ? (
             <>
               <p className="mt-1 text-sm text-muted">
-                {active ? "Live prices from Google Hotels. Pick one:" : "Live price from Google Hotels"}
+                {active
+                  ? "Hotels rated 4+ on Google Hotels, at live prices. Pick one:"
+                  : "Live price from Google Hotels"}
               </p>
               <Choices
                 name={`${id}-hotel`}
@@ -201,9 +204,16 @@ function Hotel({ hotel, currency }: { hotel: HotelOption; currency: Currency }) 
             </span>
           </>
         )}
+        {hotel.location_rating > 0 && (
+          <>
+            {" · "}
+            <span className="tabular-nums">Location {hotel.location_rating.toFixed(1)}</span>
+          </>
+        )}
         {" · "}
         <SourceLink url={hotel.link} />
       </p>
+      <HotelNotes hotel={hotel} />
     </>
   );
 }

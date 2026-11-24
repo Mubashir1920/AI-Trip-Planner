@@ -1,5 +1,6 @@
 """The plan's costs: add_up_costs totals them in Python (never the model); a plan that costs less or
-more than its spending range goes to rebalance_costs (Gemini), at most twice; send_plan posts it."""
+more than its spending range goes to rebalance_costs (Gemini), at most twice; send_plan posts it.
+A budget the model guessed is no limit: the plan's own total becomes the minimum the trip needs."""
 
 from typing import Literal
 
@@ -7,7 +8,14 @@ from langchain_core.messages import AIMessage
 
 from app.agent.common import PlannerError, announce, ask_llm, new_message_id
 from app.agent.planning import with_real_source, with_real_sources
-from app.agent.prompts import KEEP_PICKED_HOTEL, REBALANCE_DIRECTION, REBALANCE_PROMPT, describe_research, describe_trip
+from app.agent.prompts import (
+    KEEP_PICKED_HOTEL,
+    REBALANCE_DIRECTION,
+    REBALANCE_PROMPT,
+    describe_drive,
+    describe_research,
+    describe_trip,
+)
 from app.agent.state import TripState
 from app.budget import calculate_budget
 from app.schemas import Itinerary, RebalancedPlan, TripPlan
@@ -19,14 +27,15 @@ MAX_REBALANCES = 2
 
 def add_up_costs(state: TripState) -> TripState:
     announce("add_up_costs")
-    return {"cost_breakdown": calculate_budget(state["trip"], state["overview"].accommodation, state["day_plans"])}
+    costs = calculate_budget(state["trip"], state["overview"].accommodation, state["day_plans"], state.get("drive"))
+    return {"cost_breakdown": costs}
 
 
 def spending_gap(state: TripState) -> Literal["under", "over"] | None:
     """Whether the plan costs less or more than its spending range allows; None when it's in range."""
-    min_spend, max_spend = state["spending_range"]
+    min_spend, max_spend = state["spending_range"]  # no max_spend: a guessed budget, which is no limit
     total = state["cost_breakdown"].total
-    if total > max_spend:
+    if max_spend is not None and total > max_spend:
         return "over"
     return "under" if total < min_spend else None
 
@@ -38,11 +47,12 @@ def fit_score(total: float, max_spend: float) -> tuple[bool, float]:
 
 def rebalance_costs(state: TripState) -> TripState:
     announce("rebalance_costs")
-    trip, overview, costs = state["trip"], state["overview"], state["cost_breakdown"]
+    trip, overview, costs, drive = state["trip"], state["overview"], state["cost_breakdown"], state.get("drive")
     hotel_is_picked = state.get("picked_hotel") is not None  # a hotel picked from live prices stays
     count_update = {"rebalance_count": state.get("rebalance_count", 0) + 1}
 
-    # The target, and how far the plan is from it ("that's 40,000 PKR more: upgrade where...").
+    # The target, and how far the plan is from it ("that's 40,000 PKR more: upgrade where..."). There's a
+    # max_spend: without one, nothing is out of range.
     _, max_spend = state["spending_range"]
     target_cost = round(max_spend * REBALANCE_TARGET)
     direction = REBALANCE_DIRECTION[spending_gap(state)].format(gap=abs(target_cost - costs.total), currency=trip.currency)
@@ -55,11 +65,12 @@ def rebalance_costs(state: TripState) -> TripState:
         keep_hotel=KEEP_PICKED_HOTEL if hotel_is_picked else "",
     )
 
-    # What the model gets: the trip, the costs by category, the whole plan, and research.
+    # What the model gets: the trip, the drive, the costs by category, the whole plan, and research.
     current_plan = RebalancedPlan(accommodation=overview.accommodation, days=state["day_plans"])
+    drive_cost = f"the drive {costs.drive:g} (fixed), " if drive else ""
     request = (
-        f"{describe_trip(trip)}\n\nCosts now: stay {costs.accommodation:g}, food {costs.food:g}, "
-        f"activities {costs.activities:g}, transport {costs.transport:g}.\n\n"
+        f"{describe_trip(trip)}{describe_drive(drive, trip.currency)}\n\nCosts now: stay {costs.accommodation:g}, "
+        f"{drive_cost}food {costs.food:g}, activities {costs.activities:g}, transport {costs.transport:g}.\n\n"
         f"The plan:\n{current_plan.model_dump_json()}" + describe_research(state.get("research"))
     )
 
@@ -75,7 +86,7 @@ def rebalance_costs(state: TripState) -> TripState:
     new_days = with_real_sources(rebalanced.days[: trip.days], state)
 
     # Keep it only if it has every day and fits better (models overshoot).
-    new_total = calculate_budget(trip, new_stay, new_days).total
+    new_total = calculate_budget(trip, new_stay, new_days, drive).total
     if len(new_days) < trip.days or fit_score(new_total, max_spend) >= fit_score(costs.total, max_spend):
         return count_update
     return {**count_update, "overview": overview.model_copy(update={"accommodation": new_stay}), "day_plans": new_days}
@@ -83,7 +94,14 @@ def rebalance_costs(state: TripState) -> TripState:
 
 def send_plan(state: TripState) -> TripState:
     trip, overview, costs = state["trip"], state["overview"], state["cost_breakdown"]
-    picked_flight = state.get("picked_flight")
+    picked_flight, drive = state.get("picked_flight"), state.get("drive")
+
+    # A budget the model guessed becomes the plan's own total: the minimum this trip needs.
+    state_update: TripState = {}
+    if trip.budget_is_estimate:
+        trip = trip.model_copy(update={"budget": costs.total})
+        costs = calculate_budget(trip, overview.accommodation, state["day_plans"], drive)
+        state_update = {"trip": trip, "cost_breakdown": costs}
 
     # The full plan, for the plan view.
     plan = TripPlan(
@@ -92,6 +110,7 @@ def send_plan(state: TripState) -> TripState:
         budget=costs,
         hotel=state.get("picked_hotel"),
         flight=picked_flight,
+        drive=drive,
     )
 
     def money(amount: float) -> str:
@@ -105,13 +124,20 @@ def send_plan(state: TripState) -> TripState:
         text = f"I've changed day{'s' if len(day_numbers) > 1 else ''} {', '.join(map(str, day_numbers))}."
     if state.get("change_type") == "cheaper" and spending_gap(state) == "over":
         text += " I couldn't make it much cheaper without dropping the main parts of the trip."
-    if trip.budget_is_estimate:
-        text += f" You didn't give a budget, so I planned around the minimum this trip needs: about {money(trip.budget)}."
+    if trip.budget_is_estimate and state.get("change_type") == "new":
+        text += f" You didn't give a budget, so I planned for the minimum this trip needs: about {money(costs.total)}."
+    elif trip.budget_is_estimate:
+        text += f" It now comes to about {money(costs.total)}."
     elif costs.over_budget:
         text += f" It comes to about {money(costs.total)}, over your {money(trip.budget)} budget."
     else:
         text += f" It comes to about {money(costs.total)} of your {money(trip.budget)} budget."
-    # Flights aren't in the budget, so a new plan says what they add.
-    if picked_flight and state.get("change_type") == "new":
-        text += f" Flights are on top of that: about {money(picked_flight.price)} return for {people}."
-    return {"messages": [AIMessage(text, id=new_message_id(), additional_kwargs={"plan": plan.model_dump(mode="json")})]}
+    # A new plan says what it leaves out: flights aren't in the budget, and without where they start or
+    # how they travel, neither is the journey.
+    if state.get("change_type") == "new":
+        if picked_flight:
+            text += f" Flights are on top of that: about {money(picked_flight.price)} return for {people}."
+        if not (trip.origin and trip.transport):
+            text += " I left out getting there and back, since I don't know where you're starting from or how you're travelling."
+    message = AIMessage(text, id=new_message_id(), additional_kwargs={"plan": plan.model_dump(mode="json")})
+    return {**state_update, "messages": [message]}

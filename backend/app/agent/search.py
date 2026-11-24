@@ -1,23 +1,37 @@
-"""What the web says about a trip: the travel time (for understand_request), research with links
-(Tavily), and live hotel and flight offers (SerpApi). research_trip, find_hotels and find_flights
-run at the same time.
+"""What the web says about a trip: the travel time and road distance (for understand_request),
+research with links (Tavily), live hotel and flight offers (SerpApi) with what travelers say about the
+hotels (Tavily), and today's petrol price for a drive in their own car (Tavily). research_trip,
+find_hotels, find_flights and find_fuel_price run at the same time.
 
 Each is optional: without its key, or when a search fails, that part is left out and the plan uses
 the models' estimates. The same trip isn't searched twice (the *_searched_for keys)."""
 
 import logging
 import re
+from datetime import date
+
+from langchain_core.runnables import RunnableConfig
 
 from app.agent.common import PlannerError, announce, ask_llm
-from app.agent.prompts import AIRPORTS_PROMPT, JOURNEY_PROMPT, RESEARCH_PROMPT, describe_search_results, describe_trip
+from app.agent.prompts import (
+    AIRPORTS_PROMPT,
+    FUEL_PRICE_PROMPT,
+    JOURNEY_PROMPT,
+    RESEARCH_PROMPT,
+    REVIEWS_PROMPT,
+    describe_search_results,
+    describe_trip,
+)
 from app.agent.state import TripState
-from app.schemas import Airports, HotelOption, JourneyTime, Research, TripRequest
+from app.budget import price_drive
+from app.schemas import Airports, FuelPrice, HotelOption, HotelReviews, JourneyTime, Research, TripRequest
 from app.tools import serpapi, tavily
 
 logger = logging.getLogger(__name__)
 
 # A looked-up journey longer than this is a misreading, e.g. a "7-day road trip" taken as travel time.
 MAX_JOURNEY_HOURS = 48
+MAX_JOURNEY_KM = 3000
 
 OFFERS_SHOWN = 3  # hotels and flights offered in the outline
 # The outline leaves about two thirds of the budget for the rest, so a hotel fits the budget
@@ -40,9 +54,9 @@ def travel_mode(transport: str) -> str:
 
 
 def look_up_journey_time(origin: str, destination: str, transport: str, state: TripState) -> TripState:
-    """The real travel time for a route like "lahore to skardu by road", looked up once per route,
-    as a state update. {} without Tavily, before the route is known, or when the lookup fails or
-    names no source: then the model's own estimate is used."""
+    """The real travel time for a route like "lahore to skardu by road", and by road its distance for
+    pricing the drive, looked up once per route, as a state update. {} without Tavily, before the route
+    is known, or when the lookup fails or names no source: then the model's own estimate is used."""
     if not (origin and destination and tavily.configured()):
         return {}
 
@@ -53,7 +67,7 @@ def look_up_journey_time(origin: str, destination: str, transport: str, state: T
         return {"journey_route": route, "journey_time": state["journey_time"]}
 
     # Search the web, and let the model read the hours out of the results.
-    how_long = {"by air": "flight time", "by train": "train journey time"}.get(mode, "driving time")
+    how_long = {"by air": "flight time", "by train": "train journey time"}.get(mode, "distance km driving time")
     try:
         search_results = tavily.search(f"{origin} to {destination} {mode} {how_long} hours")
         journey_time = ask_llm(
@@ -66,10 +80,15 @@ def look_up_journey_time(origin: str, destination: str, transport: str, state: T
     except Exception:
         return {}
 
-    # Use it only when it's sensible and its source is one of the results (not made up).
+    # Use it only when it's sensible and its source is one of the results (not made up). The same goes
+    # for the distance, which only a trip by road needs.
+    result_urls = {result.url for result in search_results}
     is_sensible = 0 < journey_time.hours <= MAX_JOURNEY_HOURS
-    if not is_sensible or journey_time.source_url not in {result.url for result in search_results}:
+    if not is_sensible or journey_time.source_url not in result_urls:
         return {}
+    km_is_sensible = 0 < journey_time.km <= MAX_JOURNEY_KM and journey_time.km_source_url in result_urls
+    if mode != "by road" or not km_is_sensible:
+        journey_time = journey_time.model_copy(update={"km": 0, "km_source_url": ""})
     return {"journey_route": route, "journey_time": journey_time}
 
 
@@ -85,17 +104,15 @@ def research_queries(trip: TripRequest) -> list[tuple[str, bool]]:
         (f"{place} food prices meal cost restaurants", False),
         (f"{place} local transport taxi fare", False),
     ]
-    # Road trips also need the road news (only recent: it goes stale) and, by car, the fuel price.
+    # Road trips also need the road news (only recent: it goes stale). The petrol price is find_fuel_price's.
     if trip.transport and travel_mode(trip.transport) == "by road":
         queries.append((f"{trip.origin} to {place} road conditions".strip(), True))
-        if any(word in trip.transport.lower() for word in ("car", "driv")):
-            queries.append((f"current petrol price per litre {trip.currency}", False))
     return queries
 
 
 def research_trip(state: TripState) -> TripState:
-    """Places to stay, sights, food and transport prices, and for road trips fuel and road
-    conditions, each with its link."""
+    """Places to stay, sights, food and transport prices, and for road trips road conditions, each
+    with its link."""
     trip = state["trip"]
 
     # Researched already for this trip: keep it.
@@ -144,8 +161,46 @@ def pick_best_hotels(hotels: list[HotelOption], max_per_night: float) -> list[Ho
     return (within_budget + over_budget)[:OFFERS_SHOWN]
 
 
+def with_reviews(hotels: list[HotelOption], destination: str) -> list[HotelOption]:
+    """The hotels with what travelers say about them, from reviews on the web. A hotel keeps no
+    summary without Tavily, or when no reviews of it are found."""
+    if not (hotels and tavily.configured()):
+        return hotels
+
+    # One search per hotel, all at once.
+    search_results = tavily.search_all([(f"{hotel.name} {destination} hotel reviews", False) for hotel in hotels])
+    if not search_results:
+        return hotels
+
+    # The model sums up each hotel's reviews, with the link it used. Gemini, because the results are
+    # ~3,000 tokens and Groq's 8,000 a minute already go to reading the request, the journey time and
+    # the airport codes (over the limit, Groq waits ~25 s).
+    hotel_list = "\n".join(f"{number}. {hotel.name}" for number, hotel in enumerate(hotels, start=1))
+    try:
+        answer = ask_llm(
+            HotelReviews,
+            REVIEWS_PROMPT,
+            f"Hotels in {destination}:\n{hotel_list}\n\nSearch results:\n\n{describe_search_results(search_results)}",
+            "The hotel reviews step failed.",
+            primary="gemini",
+        )
+    except PlannerError:
+        return hotels
+
+    # Keep a summary only when its link is one of the results: models make links up.
+    result_urls = {result.url for result in search_results}
+    reviewed = list(hotels)
+    for review in answer.reviews:
+        if 1 <= review.hotel <= len(hotels) and review.summary and review.source_url in result_urls:
+            reviewed[review.hotel - 1] = hotels[review.hotel - 1].model_copy(
+                update={"review_summary": review.summary, "review_url": review.source_url}
+            )
+    return reviewed
+
+
 def find_hotels(state: TripState) -> TripState:
-    """Live hotel offers for the dates and group (Google Hotels), the best fits for the budget first."""
+    """Live offers for the dates and group from hotels rated 4.0 or more (Google Hotels), the best
+    fits for the budget first, with what travelers say about them."""
     trip = state["trip"]
 
     # Searched already for this trip: keep the offers.
@@ -156,7 +211,7 @@ def find_hotels(state: TripState) -> TripState:
     if not (trip.nights and serpapi.configured()):
         return no_offers  # a day trip needs no hotel
 
-    # One search for the destination, dates and group.
+    # One search for the destination, dates and group, among hotels rated 4.0 or more.
     announce("find_hotels")
     try:
         hotels_found = serpapi.hotels(trip.destination, trip.start_date, trip.end_date, trip.travelers, trip.currency)
@@ -165,9 +220,14 @@ def find_hotels(state: TripState) -> TripState:
         return no_offers
 
     # Keep the best few for the budget: the stay may take about a third of what the plan may cost.
+    # A budget the model guessed sets no limit (None), but as the minimum the trip needs it still
+    # shows what a realistic stay costs, so the offers are measured against it.
     _, max_spend = state["spending_range"]
-    best = pick_best_hotels(hotels_found, max_spend * MAX_STAY_SHARE / trip.nights)
-    return {"hotel_options": best, "hotels_searched_for": trip_key}
+    spend_guide = trip.budget if max_spend is None else max_spend
+    best = pick_best_hotels(hotels_found, spend_guide * MAX_STAY_SHARE / trip.nights)
+
+    # Add what travelers say about each, to help the user pick.
+    return {"hotel_options": with_reviews(best, trip.destination), "hotels_searched_for": trip_key}
 
 
 def find_flights(state: TripState) -> TripState:
@@ -199,3 +259,47 @@ def find_flights(state: TripState) -> TripState:
         logger.warning("Flight search failed", exc_info=True)
         return no_offers
     return {"flight_options": flights_found[:OFFERS_SHOWN], "flights_searched_for": trip_key}
+
+
+# ---- The drive: their own car there and back, at today's petrol price ----
+
+
+def find_fuel_price(state: TripState, config: RunnableConfig) -> TripState:
+    """Today's petrol price, when the group drives its own car and the road distance is known, and the
+    drive there and back worked out from it in Python. Without it the planner estimates the fuel."""
+    trip = state["trip"]
+    today = config["configurable"].get("today") or date.today().isoformat()
+
+    # Priced already today for this drive: keep it. Prices change every few days, so another day searches again.
+    trip_key = f"{trip.destination}|{trip.journey_km:g}|{trip.cars}|{trip.currency}|{today}".lower()
+    if state.get("fuel_searched_for") == trip_key:
+        return {}
+    no_drive = {"drive": None, "fuel_searched_for": ""}
+    if not (trip.cars and trip.journey_km and tavily.configured()):
+        return no_drive
+
+    # Search the past month's news, and let the model read out the latest price. Gemini, because Groq's
+    # 8,000 tokens a minute already go to reading the request and the journey time.
+    announce("find_fuel_price")
+    try:
+        search_results = tavily.search(f"petrol price in {trip.destination} today per litre", recent=True)
+        fuel = ask_llm(
+            FuelPrice,
+            FUEL_PRICE_PROMPT.format(place=trip.destination, currency=trip.currency, today=today),
+            describe_search_results(search_results),
+            "The petrol price lookup failed.",
+            primary="gemini",
+        )
+    except Exception:
+        logger.warning("Petrol price lookup failed", exc_info=True)
+        return no_drive
+
+    # Use it only when it names a price and its source is one of the results (not made up). A date
+    # that isn't a real one is left out.
+    if fuel.price_per_litre <= 0 or fuel.source_url not in {result.url for result in search_results}:
+        return no_drive
+    try:
+        date.fromisoformat(fuel.date)
+    except ValueError:
+        fuel = fuel.model_copy(update={"date": ""})
+    return {"drive": price_drive(trip, fuel), "fuel_searched_for": trip_key}

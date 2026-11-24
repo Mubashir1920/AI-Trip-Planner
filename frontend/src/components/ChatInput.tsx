@@ -2,15 +2,23 @@
 
 import { useRef, useState } from "react";
 
-/** The message box: grows with its text; Enter sends, Shift+Enter starts a new line. */
+const ROUND_BUTTON =
+  "grid size-11 shrink-0 cursor-pointer place-items-center rounded-full bg-accent text-on-accent transition-colors hover:bg-accent-hover focus-visible:ring-4 focus-visible:ring-accent/30 focus-visible:outline-none disabled:cursor-default disabled:opacity-40";
+
+/**
+ * The message box: grows with its text; Enter sends, Shift+Enter starts a new line. With `onStop`
+ * (the agent is working, or waiting for answers), the send button is a Stop button.
+ */
 export default function ChatInput({
   disabled,
   placeholder,
   onSend,
+  onStop,
 }: {
   disabled: boolean;
   placeholder: string;
   onSend: (message: string) => void;
+  onStop?: () => void;
 }) {
   const [text, setText] = useState("");
   const box = useRef<HTMLTextAreaElement>(null);
@@ -57,16 +65,19 @@ export default function ChatInput({
         }}
         className="max-h-48 min-h-11 flex-1 resize-none bg-transparent py-2.5 text-lg text-ink outline-none placeholder:text-muted/70 disabled:opacity-60"
       />
-      <button
-        type="submit"
-        disabled={disabled || !text.trim()}
-        aria-label="Send"
-        className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-full bg-accent text-on-accent transition-colors hover:bg-accent-hover focus-visible:ring-4 focus-visible:ring-accent/30 focus-visible:outline-none disabled:cursor-default disabled:opacity-40"
-      >
-        <svg aria-hidden viewBox="0 0 20 20" className="size-5">
-          <path d="M10 16V4M4.5 9.5 10 4l5.5 5.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      </button>
+      {onStop ? (
+        <button type="button" onClick={onStop} aria-label="Stop" title="Stop" className={ROUND_BUTTON}>
+          <svg aria-hidden viewBox="0 0 20 20" className="size-4">
+            <rect x="3" y="3" width="14" height="14" rx="3" fill="currentColor" />
+          </svg>
+        </button>
+      ) : (
+        <button type="submit" disabled={disabled || !text.trim()} aria-label="Send" className={ROUND_BUTTON}>
+          <svg aria-hidden viewBox="0 0 20 20" className="size-5">
+            <path d="M10 16V4M4.5 9.5 10 4l5.5 5.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+      )}
     </form>
   );
 }

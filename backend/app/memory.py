@@ -14,6 +14,7 @@ from app.config import get_settings
 from app.schemas import (
     BudgetBreakdown,
     DayPlan,
+    Drive,
     FlightOption,
     HotelOption,
     JourneyTime,
@@ -31,6 +32,7 @@ SERDE = JsonPlusSerializer(
         TripRequest,
         TripOverview,
         DayPlan,
+        Drive,
         BudgetBreakdown,
         JourneyTime,
         Research,

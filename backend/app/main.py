@@ -3,11 +3,13 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import date
 
+import anyio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.types import Command
+from starlette.concurrency import iterate_in_threadpool
 
 from app.config import get_settings
 from app.agent import PlannerError, build_graph, new_message_id
@@ -66,6 +68,7 @@ def to_chat_message(message: AnyMessage) -> ChatMessage:
         answers=extra.get("answers"),
         outline=extra.get("outline"),
         plan=extra.get("plan"),
+        new_trip=extra.get("new_trip", False),
     )
 
 
@@ -86,12 +89,11 @@ def turn_input(req: ChatRequest, graph, config: dict):
     # Answers to questions or the outline: resume the paused step with them.
     if req.answers is not None:
         return Command(resume=req.answers)
-    # A new message, with the Trip details and currency as they are now.
-    return {
-        "messages": [HumanMessage(req.message.strip(), id=new_message_id())],
-        "trip_details": req.details,
-        "currency": req.currency,
-    }
+    # A new message, with the Trip details and currency as they are now. The first one after "New
+    # trip" is marked and clears the trip so far, so the agent reads only from there on.
+    message = HumanMessage(req.message.strip(), id=new_message_id(), additional_kwargs={"new_trip": True} if req.new_trip else {})
+    fresh_start = {"trip": None, "day_plans": None, "cost_breakdown": None} if req.new_trip else {}
+    return {"messages": [message], "trip_details": req.details, "currency": req.currency, **fresh_start}
 
 
 @app.post("/api/chat")
@@ -99,7 +101,8 @@ def chat(req: ChatRequest) -> StreamingResponse:
     """Runs one turn of the conversation and streams what happens.
 
     Events: step (a step started), message (the agent said something), waiting (the agent asked
-    questions and the graph is paused for answers), error, done.
+    questions and the graph is paused for answers), error, done. The browser stops a turn (Stop) by
+    disconnecting.
     """
     graph = app.state.graph
     # thread_id picks the saved conversation; today is read by understand_request.
@@ -130,8 +133,20 @@ def chat(req: ChatRequest) -> StreamingResponse:
             yield sse("error", {"message": "Something went wrong on our side. Try again."})
         yield sse("done", {})
 
-    # A plain generator runs in a worker thread, so slow LLM calls don't block other requests.
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    async def stream():
+        turn = events()
+        try:
+            # The graph runs in worker threads, so slow LLM calls don't block other requests.
+            async for event in iterate_in_threadpool(turn):
+                yield event
+        finally:
+            # The browser disconnected (Stop, or the page closed): end the run in a worker thread. A step
+            # already running finishes first; nothing after it runs. Left alone, the stopped run would
+            # linger until garbage collection.
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(turn.close)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/chat/{thread_id}")

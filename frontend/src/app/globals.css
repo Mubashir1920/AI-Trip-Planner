@@ -72,3 +72,32 @@ input[type="number"]::-webkit-outer-spin-button {
 input[type="number"] {
   -moz-appearance: textfield;
 }
+
+/* Print layout, for "Download PDF" on a plan: PlanView marks the plan being printed with
+   data-printing. Printing the page any other way prints it as it is. */
+@page {
+  margin: 14mm;
+}
+
+@media print {
+  /* Paper is light, whatever the theme on screen. */
+  :root,
+  :root[data-theme] {
+    color-scheme: light;
+  }
+
+  /* Only the plan: hide every element that isn't it, inside it, or around it. */
+  body:has([data-printing]) *:not([data-printing], [data-printing] *, :has([data-printing])) {
+    display: none !important;
+  }
+
+  /* Print the budget bars (browsers skip backgrounds by default); cards get a thin border on
+     white paper, and a card (a whole day) never splits across pages. */
+  [data-printing] {
+    print-color-adjust: exact;
+  }
+  [data-printing] section {
+    border: 1px solid var(--line);
+    break-inside: avoid;
+  }
+}

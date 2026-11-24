@@ -22,8 +22,9 @@ def new_message_id() -> str:
 STEP_LABELS = {
     "understand_request": "Reading your message",
     "research_trip": "Looking up places and prices",
-    "find_hotels": "Finding hotels",
+    "find_hotels": "Finding hotels and reading reviews",
     "find_flights": "Finding flights",
+    "find_fuel_price": "Checking today's petrol price",
     "outline_trip": "Outlining your trip",
     "plan_days": "Planning each day",
     "add_up_costs": "Adding up the budget",

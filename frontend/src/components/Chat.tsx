@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import AgentActivity from "@/components/AgentActivity";
 import ChatInput from "@/components/ChatInput";
@@ -42,7 +42,27 @@ function savedThreadId(): string {
 
 /** A message the browser shows straight away, before the server has it. */
 function localMessage(fields: Pick<ChatMessage, "text"> & Partial<ChatMessage>): ChatMessage {
-  return { id: crypto.randomUUID(), role: "user", questions: [], answers: null, outline: null, plan: null, ...fields };
+  return {
+    id: crypto.randomUUID(),
+    role: "user",
+    questions: [],
+    answers: null,
+    outline: null,
+    plan: null,
+    new_trip: false,
+    ...fields,
+  };
+}
+
+/** Where a fresh trip starts in the conversation: the agent reads only what comes after it. */
+function NewTripLine() {
+  return (
+    <div className="flex items-center gap-3 text-sm font-medium text-muted">
+      <span className="h-px flex-1 bg-line" />
+      New trip
+      <span className="h-px flex-1 bg-line" />
+    </div>
+  );
 }
 
 /** The conversation with the agent: messages, questions, live progress, and the input. */
@@ -50,18 +70,19 @@ export default function Chat() {
   const currency = useCurrency();
   const today = useToday();
   // Read in the browser only; the server prerenders an empty chat. Never rendered directly.
-  const [threadId, setThreadId] = useState(() => (typeof window === "undefined" ? "" : savedThreadId()));
+  const [threadId] = useState(() => (typeof window === "undefined" ? "" : savedThreadId()));
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [waiting, setWaiting] = useState(false); // the agent asked questions and waits for answers
   const [details, setDetails] = useState<TripDetailsValues>(NO_DETAILS);
   const [status, setStatus] = useState<ChatStatus>({ kind: "idle" });
   const [restoring, setRestoring] = useState(true);
-  const firstThreadId = useRef(threadId);
+  const [freshStart, setFreshStart] = useState(false); // "New trip" pressed: the next message starts afresh
+  const stopper = useRef<AbortController | null>(null); // ends the running turn (Stop, New trip)
   const list = useRef<HTMLDivElement>(null);
 
   // After a reload, continue the saved conversation from Supabase.
   useEffect(() => {
-    loadChat(firstThreadId.current)
+    loadChat(threadId)
       .then((thread) => {
         setMessages(thread.messages);
         setWaiting(thread.waiting);
@@ -69,17 +90,19 @@ export default function Chat() {
       })
       .catch(() => {}) // backend offline: start empty; BackendStatus explains
       .finally(() => setRestoring(false));
-  }, []);
+  }, [threadId]);
 
-  // Bring the newest message (or the activity panel) into view.
+  // Bring the newest message (or the activity panel, or the New trip line) into view.
   useEffect(() => {
     list.current?.lastElementChild?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [messages.length, status.kind]);
+  }, [messages.length, status.kind, freshStart]);
 
   async function run(turn: ChatTurn, shown?: ChatMessage) {
     if (shown) setMessages((m) => [...m, shown]);
     setWaiting(false);
     setStatus({ kind: "working", steps: [] });
+    const controller = new AbortController();
+    stopper.current = controller;
 
     let failed: ChatStatus | null = null;
     try {
@@ -100,8 +123,10 @@ export default function Chat() {
           // "Try again" re-runs only the step that failed, or the whole turn if the backend couldn't save it.
           else if (event.type === "error") failed = { kind: "failed", message: event.message, retry: { ...turn, retry: true } };
         },
+        controller.signal,
       );
     } catch (err) {
+      if (controller.signal.aborted) return; // stopped: stop() or newTrip() has set the status
       // The turn never started, so "Try again" sends the same turn again.
       const message = err instanceof ApiError ? err.message : "Something unexpected went wrong.";
       failed = { kind: "failed", message, retry: turn };
@@ -109,7 +134,10 @@ export default function Chat() {
     setStatus(failed ?? { kind: "idle" });
   }
 
-  const send = (message: string) => run({ message }, localMessage({ text: message }));
+  function send(message: string) {
+    setFreshStart(false);
+    run({ message, new_trip: freshStart }, localMessage({ text: message, new_trip: freshStart }));
+  }
 
   const answer = (answers: Answers) =>
     run({ answers }, localMessage({ text: Object.values(answers).join("\n"), answers }));
@@ -119,9 +147,19 @@ export default function Chat() {
   const reviewOutline = (answers: Answers) =>
     run({ answers }, localMessage({ text: answers.outline || "Plan the days.", answers }));
 
+  // Stop: ends the running turn (the server stops after the step it's on), or leaves the questions or
+  // outline unanswered. The next message carries on with what the agent knows.
+  function stop() {
+    stopper.current?.abort();
+    setWaiting(false);
+    setStatus({ kind: "stopped" });
+  }
+
+  // A fresh trip in the same conversation, below a "New trip" line: stops the agent if it's working,
+  // and the next message is sent with new_trip, so the agent forgets everything before it.
   function newTrip() {
-    setThreadId(newThreadId());
-    setMessages([]);
+    stopper.current?.abort();
+    setFreshStart(true);
     setWaiting(false);
     setDetails(NO_DETAILS);
     setStatus({ kind: "idle" });
@@ -132,9 +170,9 @@ export default function Chat() {
     ? "Loading your conversation…"
     : waiting
       ? messages.at(-1)?.outline
-        ? "Check the outline above first"
-        : "Answer the questions above first"
-      : messages.length === 0
+        ? "Check the outline above, or press Stop"
+        : "Answer the questions above, or press Stop"
+      : messages.length === 0 || freshStart
         ? "I want to go to…"
         : "Reply, or ask for changes";
 
@@ -165,8 +203,17 @@ export default function Chat() {
                 />
               );
             }
+            if (m.new_trip) {
+              return (
+                <Fragment key={m.id}>
+                  <NewTripLine />
+                  <Message message={m} />
+                </Fragment>
+              );
+            }
             return <Message key={m.id} message={m} />;
           })}
+          {freshStart && <NewTripLine />}
 
           <AnimatePresence mode="wait">
             {status.kind === "working" && (
@@ -190,19 +237,29 @@ export default function Chat() {
                 </button>
               </motion.div>
             )}
+            {status.kind === "stopped" && (
+              <motion.p key="stopped" {...reveal} className="text-sm text-muted">
+                Stopped. Send a message to carry on, or start a new trip.
+              </motion.p>
+            )}
           </AnimatePresence>
         </div>
       )}
 
       <div className="flex flex-col gap-3">
-        <ChatInput disabled={busy || waiting} placeholder={placeholder} onSend={send} />
+        <ChatInput
+          disabled={busy || waiting}
+          placeholder={placeholder}
+          onSend={send}
+          onStop={status.kind === "working" || waiting ? stop : undefined}
+        />
         <div className="flex flex-wrap items-start justify-between gap-3">
           <TripDetailsPanel values={details} today={today} onChange={setDetails} />
           {messages.length > 0 && (
             <button
               type="button"
               onClick={newTrip}
-              disabled={status.kind === "working"}
+              disabled={freshStart}
               className="cursor-pointer rounded-full border border-line bg-surface px-4 py-2 text-sm font-medium transition-colors hover:border-accent focus-visible:ring-4 focus-visible:ring-accent/30 focus-visible:outline-none disabled:cursor-default disabled:opacity-50"
             >
               New trip

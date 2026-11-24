@@ -14,6 +14,8 @@ from app.schemas import FlightOption, HotelOption
 
 URL = "https://serpapi.com/search.json"
 TIMEOUT_SECONDS = 30  # Google Flights searches take ~5-10 s
+GOOD_RATING = 8  # Google Hotels' filter for hotels rated 4.0 or more
+NEARBY_SHOWN = 2  # places near a hotel, in Google's order
 
 
 def configured() -> bool:
@@ -31,8 +33,8 @@ def search(params: dict) -> dict:
 
 
 def hotels(destination: str, check_in: date, check_out: date, travelers: int, currency: str) -> list[HotelOption]:
-    """Hotels with a live price, for the group in rooms of two. Google prices a room for the
-    guests searched, so the search is for one room and the price is multiplied by the rooms."""
+    """Hotels rated 4.0 or more with a live price, for the group in rooms of two. Google prices a
+    room for the guests searched, so the search is for one room and the price is multiplied by the rooms."""
     rooms = ceil(travelers / 2)
     results = search(
         {
@@ -41,6 +43,7 @@ def hotels(destination: str, check_in: date, check_out: date, travelers: int, cu
             "check_in_date": check_in.isoformat(),
             "check_out_date": check_out.isoformat(),
             "adults": min(travelers, 2),
+            "rating": GOOD_RATING,
             "currency": currency,
             "hl": "en",
         }
@@ -60,10 +63,25 @@ def hotels(destination: str, check_in: date, check_out: date, travelers: int, cu
                 rooms=rooms,
                 rating=listing.get("overall_rating") or 0,
                 reviews=listing.get("reviews") or 0,
+                location_rating=listing.get("location_rating") or 0,
+                nearby=nearby_places(listing),
                 link=listing.get("link") or google_hotels_page,
             )
         )
     return hotel_options
+
+
+def nearby_places(listing: dict) -> list[str]:
+    """Places near a hotel with how to get there, e.g. "Hagia Sophia (5 min walking)". Airports are
+    left out: Google lists the nearest big one even when it's 13 hours away (Skardu)."""
+    described = []
+    for place in listing.get("nearby_places", []):
+        if "airport" in place["name"].lower():
+            continue
+        ways_there = place.get("transportations") or []
+        way = f" ({ways_there[0]['duration']} {ways_there[0]['type'].lower()})" if ways_there else ""
+        described.append(place["name"] + way)
+    return described[:NEARBY_SHOWN]
 
 
 def flights(origin: str, destination: str, outbound: date, back: date, travelers: int, currency: str) -> list[FlightOption]:

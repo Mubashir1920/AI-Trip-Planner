@@ -1,5 +1,9 @@
+"use client";
+
+import { useRef } from "react";
+import HotelNotes from "@/components/HotelNotes";
 import SourceLink from "@/components/SourceLink";
-import type { BudgetBreakdown, DayPlan, FlightOption, PlanItem, TripPlan } from "@/lib/types";
+import type { BudgetBreakdown, DayPlan, Drive, FlightOption, PlanItem, TripPlan } from "@/lib/types";
 import { duration, flightTime, money, shortDate } from "@/lib/format";
 
 const TIMES: PlanItem["time_of_day"][] = ["morning", "afternoon", "evening"];
@@ -9,9 +13,29 @@ const CATEGORY_LABEL: Record<PlanItem["category"], string> = {
   transport: "Transport",
 };
 
-/** The finished plan: overview, budget, where to stay, flights, each day, tips. */
+/**
+ * Prints one plan on its own (the print layout is in globals.css), so the browser's print dialog
+ * can save it as a PDF. The page title becomes the PDF's suggested file name.
+ */
+function printPlan(plan: HTMLElement, title: string) {
+  const pageTitle = document.title;
+  plan.dataset.printing = "";
+  document.title = title;
+  window.addEventListener(
+    "afterprint",
+    () => {
+      delete plan.dataset.printing;
+      document.title = pageTitle;
+    },
+    { once: true },
+  );
+  window.print();
+}
+
+/** The finished plan: overview, budget, where to stay, flights or the drive, each day, tips. */
 export default function PlanView({ plan }: { plan: TripPlan }) {
-  const { trip, itinerary, budget, hotel, flight } = plan;
+  const { trip, itinerary, budget, hotel, flight, drive } = plan;
+  const root = useRef<HTMLDivElement>(null);
   const days = itinerary.days.length;
   const cur = trip.currency;
   const live = Boolean(hotel); // the stay is a live Google Hotels price
@@ -20,9 +44,19 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
     itinerary.days.some((day) => day.items.some((item) => item.source_url));
 
   return (
-    <div className="flex flex-col gap-6">
+    <div ref={root} className="flex flex-col gap-6">
       <section className="rounded-3xl bg-surface p-6 sm:p-8">
-        <h2 className="font-wide text-3xl font-bold tracking-tight sm:text-4xl">{trip.destination}</h2>
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
+          <h2 className="font-wide text-3xl font-bold tracking-tight sm:text-4xl">{trip.destination}</h2>
+          <button
+            type="button"
+            onClick={() => root.current && printPlan(root.current, `${trip.destination} trip ${trip.start_date}`)}
+            title="Opens the print dialog: choose Save as PDF"
+            className="cursor-pointer rounded-full border border-line bg-surface px-4 py-2 text-sm font-medium transition-colors hover:border-accent focus-visible:ring-4 focus-visible:ring-accent/30 focus-visible:outline-none print:hidden"
+          >
+            Download PDF
+          </button>
+        </div>
         <p className="mt-2 text-muted">
           {shortDate(trip.start_date)} to {shortDate(trip.end_date)}, {days} day{days === 1 ? "" : "s"},{" "}
           {trip.travelers} traveler{trip.travelers === 1 ? "" : "s"}
@@ -36,13 +70,14 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
         <p className="mt-4 max-w-prose text-pretty">{itinerary.summary}</p>
       </section>
 
-      <div className="grid gap-6 md:grid-cols-2">
+      <div className="grid gap-6 md:grid-cols-2 print:grid-cols-2">
         <BudgetSummary
           budget={budget}
           limit={trip.budget}
           estimated={trip.budget_is_estimate}
           live={live}
           sourced={sourced}
+          driven={Boolean(drive)}
           flight={flight}
           travelers={trip.travelers}
           currency={cur}
@@ -52,6 +87,7 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
           <h3 className="font-wide text-lg font-semibold">Where to stay</h3>
           <p className="mt-3 text-xl font-semibold">{itinerary.accommodation.area}</p>
           <p className="mt-1 text-muted">{itinerary.accommodation.suggestion}</p>
+          {hotel && <HotelNotes hotel={hotel} />}
           <p className="mt-4 text-sm text-muted">
             {live ? "" : "About "}
             {money(itinerary.accommodation.nightly_cost, cur)} a night for the group ·{" "}
@@ -62,6 +98,7 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
       </div>
 
       {flight && <FlightCard flight={flight} travelers={trip.travelers} currency={cur} />}
+      {drive && <DriveCard drive={drive} from={trip.origin} to={trip.destination} currency={cur} />}
 
       {itinerary.days.map((day) => (
         <DayCard key={day.day} day={day} date={shortDate(trip.start_date, day.day - 1)} currency={cur} />
@@ -87,15 +124,17 @@ function BudgetSummary({
   estimated,
   live,
   sourced,
+  driven,
   flight,
   travelers,
   currency,
 }: {
   budget: BudgetBreakdown;
   limit: number;
-  estimated: boolean; // the agent assumed the minimum budget because the user didn't give one
+  estimated: boolean; // the user didn't give a budget: the plan's total is the minimum the trip needs
   live: boolean; // the stay is a live hotel price
   sourced: boolean; // some prices come from web research
+  driven: boolean; // the drive there and back is worked out from today's petrol price
   flight: FlightOption | null; // shown apart: the budget doesn't cover flights
   travelers: number;
   currency: string;
@@ -107,28 +146,35 @@ function BudgetSummary({
     ? `The stay is a live price from Google Hotels; other ${others}.`
     : sourced
       ? "Prices with a link come from web research; the rest are AI estimates. None are live quotes."
-      : "All prices are AI estimates, not live quotes.";
+      : `${driven ? "Other" : "All"} prices are AI estimates, not live quotes.`;
+  const driveNote = driven ? "The drive is worked out from the road distance and today's petrol price. " : "";
 
-  const rows = [
+  const rows: [string, number][] = [
     ["Stay", budget.accommodation],
+    ...(budget.drive > 0 ? [["Getting there", budget.drive] as [string, number]] : []),
     ["Food", budget.food],
     ["Activities", budget.activities],
     ["Transport", budget.transport],
-  ] as const;
+  ];
 
   return (
     <section className="rounded-3xl bg-surface p-6 sm:p-8">
       <h3 className="font-wide text-lg font-semibold">Budget</h3>
       <p className="mt-3 font-wide text-3xl font-semibold tabular-nums">
         {money(budget.total, currency)}
-        <span className="ml-2 font-sans text-base font-normal text-muted">of {money(limit, currency)}</span>
+        {!estimated && (
+          <span className="ml-2 font-sans text-base font-normal text-muted">of {money(limit, currency)}</span>
+        )}
       </p>
-      <p className={`mt-1 text-sm font-medium ${budget.over_budget ? "text-danger" : "text-ok"}`}>
-        {budget.over_budget
-          ? `Over budget by ${money(-budget.remaining, currency)}`
-          : `${money(budget.remaining, currency)} left over`}
-      </p>
-      {estimated && <p className="mt-1 text-sm text-muted">The budget is the agent&apos;s estimate of the minimum.</p>}
+      {estimated ? (
+        <p className="mt-1 text-sm text-muted">The minimum this trip needs: you didn&apos;t give a budget.</p>
+      ) : (
+        <p className={`mt-1 text-sm font-medium ${budget.over_budget ? "text-danger" : "text-ok"}`}>
+          {budget.over_budget
+            ? `Over budget by ${money(-budget.remaining, currency)}`
+            : `${money(budget.remaining, currency)} left over`}
+        </p>
+      )}
       {flight && (
         <p className="mt-1 text-sm text-muted">
           Flights not included: <span className="tabular-nums">{money(flight.price, currency)}</span> return for{" "}
@@ -152,7 +198,10 @@ function BudgetSummary({
           </div>
         ))}
       </dl>
-      <p className="mt-4 text-xs text-muted">{note}</p>
+      <p className="mt-4 text-xs text-muted">
+        {driveNote}
+        {note}
+      </p>
     </section>
   );
 }
@@ -193,6 +242,38 @@ function FlightCard({ flight, travelers, currency }: { flight: FlightOption; tra
         ) : (
           "Google Flights"
         )}
+      </p>
+    </section>
+  );
+}
+
+function DriveCard({ drive, from, to, currency }: { drive: Drive; from: string; to: string; currency: string }) {
+  const cars = drive.cars === 1 ? "1 car" : `${drive.cars} cars`;
+  return (
+    <section className="rounded-3xl bg-surface p-6 sm:p-8">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h3 className="font-wide text-lg font-semibold">Getting there</h3>
+        <p className="text-sm text-muted">Worked out from today&apos;s petrol price</p>
+      </div>
+      <div className="mt-3 flex flex-wrap justify-between gap-x-6 gap-y-2">
+        <div className="min-w-0">
+          <p className="text-xl font-semibold text-pretty">
+            Drive {from} to {to} and back
+          </p>
+          <p className="mt-1 text-muted tabular-nums">
+            {Math.round(drive.km)} km each way · {cars} at about {drive.km_per_litre} km a litre · {drive.litres}{" "}
+            litres
+          </p>
+        </div>
+        <div className="shrink-0 sm:text-right">
+          <p className="font-wide text-2xl font-semibold tabular-nums">{money(drive.cost, currency)}</p>
+          <p className="text-sm text-muted">petrol, there and back</p>
+        </div>
+      </div>
+      <p className="mt-4 text-sm text-muted">
+        Petrol at <span className="tabular-nums">{money(drive.price_per_litre, currency, 2)}</span> a litre
+        {drive.price_date && ` from ${shortDate(drive.price_date)}`} · <SourceLink url={drive.price_source} /> ·
+        Distance: <SourceLink url={drive.km_source} />
       </p>
     </section>
   );

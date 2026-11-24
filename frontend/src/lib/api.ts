@@ -23,14 +23,20 @@ export async function loadChat(threadId: string): Promise<ChatThread> {
  * Sends one chat turn and calls `onEvent` for each event the server streams back (server-sent
  * events: "event: <type>" and "data: <json>" lines, with a blank line after each event).
  * Throws ApiError if the turn couldn't start; problems during the turn arrive as "error" events.
+ * Aborting `signal` (Stop) disconnects, which stops the turn on the server too.
  */
-export async function streamChat(request: ChatRequest, onEvent: (event: ChatEvent) => void): Promise<void> {
+export async function streamChat(
+  request: ChatRequest,
+  onEvent: (event: ChatEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
   let res: Response;
   try {
     res = await fetch(`${API_URL}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
+      signal,
     });
   } catch {
     throw new ApiError("Couldn't reach the planner. Check that the backend is running, then try again.");

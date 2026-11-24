@@ -8,8 +8,11 @@ from langgraph.types import interrupt
 from app.agent.common import PlannerError, announce, ask_llm, new_message_id
 from app.agent.prompts import (
     DAYS_PROMPT,
+    DAYS_SPEND_LIMIT,
+    DAYS_SPEND_MINIMUM,
     OVERVIEW_PROMPT,
     REDO_DAYS_PROMPT,
+    describe_drive,
     describe_flight,
     describe_research,
     describe_trip,
@@ -54,7 +57,9 @@ def users_pick[T: (HotelOption, FlightOption)](options: list[T], answer: str | N
 def stay_from_hotel(hotel: HotelOption) -> Accommodation:
     """The picked hotel as the plan's stay, at its live price."""
     rooms = f"{hotel.rooms} room{'s' if hotel.rooms > 1 else ''}"
-    rated = f"Rated {hotel.rating:.1f} from {hotel.reviews:,} reviews on Google. " if hotel.rating and hotel.reviews else ""
+    rated = f"Rated {hotel.rating:.1f} from {hotel.reviews:,} reviews on Google" if hotel.rating and hotel.reviews else ""
+    if rated:
+        rated += f", {hotel.location_rating:.1f} for its location. " if hotel.location_rating else ". "
     return Accommodation(
         area=hotel.name,
         suggestion=f"{rated}The price is for {rooms}.",
@@ -72,9 +77,9 @@ def outline_trip(state: TripState) -> TripState:
     picked_hotel = previous_pick_or_first(hotel_options, state.get("picked_hotel"))
     picked_flight = previous_pick_or_first(flight_options, state.get("picked_flight"))
 
-    # What the model gets: the trip, what research found, the flight, the hotel, and a change the user asked for.
+    # What the model gets: the trip, what research found, the flight or the drive, the hotel, and a change the user asked for.
     request = describe_trip(trip, state.get("cost_breakdown")) + describe_research(state.get("research"))
-    request += describe_flight(picked_flight)
+    request += describe_flight(picked_flight) + describe_drive(state.get("drive"), trip.currency)
     if picked_hotel:
         request += f"\n\nWhere they stay, picked from live prices: {picked_hotel.name}, {picked_hotel.nightly_cost:g} {trip.currency} a night."
     if state.get("outline_change_request"):
@@ -141,17 +146,24 @@ def plan_days(state: TripState) -> TripState:
     announce("plan_days")
     trip, overview = state["trip"], state["overview"]
 
-    # What the days may cost: what the plan may cost minus the stay (at least a third of it).
+    # What the days may cost: what the plan may cost minus the stay and the drive (at least a third of it).
+    # A budget the model guessed is no limit: the days are then the cheapest realistic ones.
     _, max_spend = state["spending_range"]  # the budget, or less when the user asked for a cheaper plan
-    stay_cost = overview.accommodation.nightly_cost * trip.nights
-    days_budget = max(max_spend - stay_cost, max_spend * MIN_DAY_SHARE)
+    drive = state.get("drive")
+    if max_spend is None:
+        spend_rule = DAYS_SPEND_MINIMUM
+    else:
+        fixed_costs = overview.accommodation.nightly_cost * trip.nights + (drive.cost if drive else 0)
+        days_budget = max(max_spend - fixed_costs, max_spend * MIN_DAY_SHARE)
+        fixed = "the stay and the drive" if drive else "the stay"
+        spend_rule = DAYS_SPEND_LIMIT.format(spend=days_budget, currency=trip.currency, fixed=fixed)
 
-    # What the model gets: the trip, where they stay, the flight, the day themes, and research.
+    # What the model gets: the trip, where they stay, the flight or the drive, the day themes, and research.
     day_themes = "\n".join(f"Day {theme.day}: {theme.title}" for theme in overview.day_themes[: trip.days])
     conversation: list[AnyMessage] = [
         HumanMessage(
             f"{describe_trip(trip, state.get('cost_breakdown'))}\nStaying in: {overview.accommodation.area}"
-            f"{describe_flight(state.get('picked_flight'))}\n\nDays:\n{day_themes}"
+            f"{describe_flight(state.get('picked_flight'))}{describe_drive(drive, trip.currency)}\n\nDays:\n{day_themes}"
             + describe_research(state.get("research"))
         )
     ]
@@ -162,7 +174,7 @@ def plan_days(state: TripState) -> TripState:
     for provider in ("groq", "groq", "gemini"):
         answer = ask_llm(
             DayPlans,
-            DAYS_PROMPT.format(currency=trip.currency, days=trip.days, spend=days_budget),
+            DAYS_PROMPT.format(currency=trip.currency, days=trip.days, spend_rule=spend_rule),
             conversation,
             "The AI planner couldn't fill in your days right now. Try again.",
             primary=provider,
@@ -185,7 +197,8 @@ def replan_days(state: TripState) -> TripState:
     answer = ask_llm(
         DayPlans,
         REDO_DAYS_PROMPT.format(currency=trip.currency, numbers=", ".join(map(str, day_numbers))),
-        f"{describe_trip(trip)}\nStaying in: {state['overview'].accommodation.area}\n\n"
+        f"{describe_trip(trip)}\nStaying in: {state['overview'].accommodation.area}"
+        f"{describe_drive(state.get('drive'), trip.currency)}\n\n"
         f"The plan:\n{DayPlans(days=state['day_plans']).model_dump_json()}\n\n"
         f"The traveler asks: {state['messages'][-1].content}" + describe_research(state.get("research")),
         failure_message,
