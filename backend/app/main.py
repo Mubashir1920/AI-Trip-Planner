@@ -11,11 +11,12 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.types import Command
 from starlette.concurrency import iterate_in_threadpool
 
+from app.chats import UNTITLED, message_title, trip_title
 from app.config import get_settings
 from app.agent import PlannerError, build_graph, new_message_id
 from app.llm import providers_configured
-from app.memory import open_checkpointer
-from app.schemas import ChatMessage, ChatRequest, ChatThread
+from app.memory import open_storage
+from app.schemas import ChatMessage, ChatRequest, ChatSummary, ChatThread, TripRequest
 from app.tools import serpapi, tavily
 
 settings = get_settings()
@@ -24,9 +25,16 @@ logger = logging.getLogger("uvicorn.error")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # One graph for the app's lifetime; it saves every conversation through the checkpointer.
-    with open_checkpointer() as checkpointer:
-        app.state.graph = build_graph(checkpointer)
+    # One graph for the app's lifetime; it saves every conversation through the checkpointer. The chat
+    # list names them for the sidebar.
+    with open_storage() as (checkpointer, chats):
+        graph = build_graph(checkpointer)
+        added = chats.add_missing(lambda thread_id: graph.get_state(thread_config(thread_id)).values or {})
+        if added:
+            logger.info("Added %d saved conversations to the chat list", added)
+        app.state.graph = graph
+        app.state.checkpointer = checkpointer
+        app.state.chats = chats
         yield
 
 
@@ -51,6 +59,10 @@ def health():
         "live_prices": serpapi.configured(),
         "memory": "postgres" if settings.database_url else "in-memory",
     }
+
+
+def thread_config(thread_id: str) -> dict:
+    return {"configurable": {"thread_id": thread_id}}
 
 
 def sse(event: str, data: dict) -> str:
@@ -104,12 +116,17 @@ def chat(req: ChatRequest) -> StreamingResponse:
     questions and the graph is paused for answers), error, done. The browser stops a turn (Stop) by
     disconnecting.
     """
-    graph = app.state.graph
+    graph, chats = app.state.graph, app.state.chats
     # thread_id picks the saved conversation; today is read by understand_request.
     config = {"configurable": {"thread_id": req.thread_id, "today": user_today(req.today).isoformat()}}
+    listed = False  # the chat is in the chat list (it was when this turn started)
 
     def events():
+        nonlocal listed
         try:
+            # The sidebar lists the chat from its first message on, most recently active first.
+            chats.touch(req.thread_id, message_title(req.message) or UNTITLED)
+            listed = True
             run_input = turn_input(req, graph, config)
             for mode, chunk in graph.stream(run_input, config, stream_mode=["custom", "updates"]):
                 # A step started (announce() in the node).
@@ -121,6 +138,9 @@ def chat(req: ChatRequest) -> StreamingResponse:
                     if step_name == "__interrupt__":
                         yield sse("waiting", {})
                     elif isinstance(state_update, dict):
+                        # Once the agent knows the trip, the chat is named after it.
+                        if isinstance(trip := state_update.get("trip"), TripRequest):
+                            chats.rename(req.thread_id, trip_title(trip))
                         for message in state_update.get("messages", []):
                             if isinstance(message, AIMessage):
                                 yield sse("message", to_chat_message(message).model_dump(mode="json"))
@@ -132,6 +152,15 @@ def chat(req: ChatRequest) -> StreamingResponse:
             logger.exception("Chat turn failed")
             yield sse("error", {"message": "Something went wrong on our side. Try again."})
         yield sse("done", {})
+
+    def drop_if_deleted():
+        """The chat was deleted while this turn ran (the browser leaves a chat it deletes, which stops the
+        turn): the step that was running may have saved after the delete, so delete what it saved."""
+        try:
+            if listed and not chats.exists(req.thread_id):
+                app.state.checkpointer.delete_thread(req.thread_id)
+        except Exception:
+            logger.exception("Couldn't check whether chat %s was deleted", req.thread_id)
 
     async def stream():
         turn = events()
@@ -145,13 +174,28 @@ def chat(req: ChatRequest) -> StreamingResponse:
             # linger until garbage collection.
             with anyio.CancelScope(shield=True):
                 await anyio.to_thread.run_sync(turn.close)
+                await anyio.to_thread.run_sync(drop_if_deleted)
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/api/chats")
+def list_chats() -> list[ChatSummary]:
+    """The saved chats for the sidebar, most recently active first."""
+    return app.state.chats.recent(limit=100)
+
+
+@app.delete("/api/chat/{thread_id}", status_code=204)
+def delete_chat(thread_id: str) -> None:
+    """Deletes a chat for good: the conversation first, then its place in the list (so if the second
+    fails, deleting again finishes the job)."""
+    app.state.checkpointer.delete_thread(thread_id)
+    app.state.chats.delete(thread_id)
+
+
 @app.get("/api/chat/{thread_id}")
 def load_chat(thread_id: str) -> ChatThread:
-    snapshot = app.state.graph.get_state({"configurable": {"thread_id": thread_id}})
+    snapshot = app.state.graph.get_state(thread_config(thread_id))
     saved_state = snapshot.values or {}
     return ChatThread(
         messages=[to_chat_message(message) for message in saved_state.get("messages", [])],

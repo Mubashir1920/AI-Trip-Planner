@@ -161,9 +161,18 @@ def check_trip(
         "budget": budget > 0,
         "getting_there": bool(origin and transport) or "getting_there" in answered_fields or planned_here,
     }
-    missing = {field: "" for field, known in has_value.items() if not known}
-    if missing:
-        return None, missing
+    problems: dict[CheckedField, str] = {}
+    # A destination the model doesn't know (likely misspelt) is asked about once a trip, with the place it
+    # thinks was meant; never corrected silently. After the answer, or a plan made for it, it stands.
+    if destination and reading.destination_unrecognised and not ("place" in asked_fields or planned_here):
+        suggestion = reading.destination_suggestion.strip()
+        if suggestion and suggestion.lower() != destination.lower():
+            problems["place"] = f"I couldn't find a place called {destination}. Did you mean {suggestion}?"
+        else:
+            problems["place"] = f"I couldn't find a place called {destination}. Could you check the spelling?"
+    problems |= {field: "" for field, known in has_value.items() if not known}
+    if problems:
+        return None, problems
 
     # Build the trip; TripRequest's rules catch invalid values (past dates, a trip too long).
     try:
@@ -250,7 +259,8 @@ def build_questions(
     questions = []
     for field, reason in problems.items():
         text = model_wording.get(field) or FALLBACK_QUESTIONS[field].format(currency=currency)
-        questions.append(Question(field=field, text=f"{reason.rstrip('.')}. {text}" if reason else text))
+        lead = reason if reason.endswith("?") else f"{reason.rstrip('.')}."  # a reason can end in its own question
+        questions.append(Question(field=field, text=f"{lead} {text}" if reason else text))
 
     # Then the model's own questions (who's going, special needs), capped.
     if may_add_own_questions:
@@ -393,4 +403,11 @@ def ask_questions(state: TripState) -> TripState:
 
     # The answers go into the conversation as "question → answer" lines, for the model to read next.
     lines = [f"{question['text']} → {answers.get(question['field'], '').strip() or '(no answer)'}" for question in questions]
-    return {"messages": [HumanMessage("\n".join(lines), id=new_message_id(), additional_kwargs={"answers": answers})]}
+    message = HumanMessage("\n".join(lines), id=new_message_id(), additional_kwargs={"answers": answers})
+
+    # An answer about a place the agent couldn't find decides the destination, over the one in Trip details
+    # (the panel drops it too): otherwise "yes, Khanaspur" would be overruled by the misspelt name.
+    trip_details = state.get("trip_details")
+    if answers.get("place", "").strip() and trip_details and trip_details.destination:
+        return {"messages": [message], "trip_details": trip_details.model_copy(update={"destination": ""})}
+    return {"messages": [message]}

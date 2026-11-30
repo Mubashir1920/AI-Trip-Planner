@@ -113,10 +113,21 @@ export type Drive = {
   price_source: string; // the web page the petrol price comes from
 };
 
+/** The bus or train there and back, a ticket each way for every traveler, worked out in Python from the fare on the web. */
+export type Tickets = {
+  mode: "bus" | "train";
+  route: string; // the service and its legs, as the source gives them; "" when it doesn't say
+  fare: number; // one adult ticket, one way, trip currency
+  travelers: number;
+  cost: number; // there and back, everyone, trip currency
+  source: string; // the web page the fare comes from
+};
+
 /** Calculated by the backend in Python from the itinerary's estimates. */
 export type BudgetBreakdown = {
   accommodation: number;
   drive: number; // the drive there and back (Drive.cost); 0 without one
+  tickets: number; // the bus or train there and back (Tickets.cost); 0 without them
   food: number;
   activities: number;
   transport: number;
@@ -132,13 +143,15 @@ export type TripPlan = {
   hotel: HotelOption | null; // the picked hotel when the stay is a live price
   flight: FlightOption | null; // the picked flight; not part of the budget
   drive: Drive | null; // the drive there and back when it's worked out from web prices
+  tickets: Tickets | null; // the bus or train there and back when it's worked out from the fare on the web
 };
 
 // ---- API: chat ----
 
 /**
  * A question from the agent. field is what the backend checks before planning ("destination",
- * "dates", "travelers", "budget", "getting_there", "journey"), or "extra-1", "extra-2"… for the agent's own questions.
+ * "dates", "travelers", "budget", "getting_there", "journey", "place": a destination it doesn't know),
+ * or "extra-1", "extra-2"… for the agent's own questions.
  */
 export type Question = { field: string; text: string };
 
@@ -159,7 +172,6 @@ export type ChatRequest = {
   message?: string;
   answers?: Answers; // answers to the agent's questions
   retry?: boolean; // re-run the step that failed (sent with the turn, in case it wasn't saved)
-  new_trip?: boolean; // the first message after "New trip": the agent forgets the trip so far
   details: TripDetails;
   currency: Currency; // the app-wide currency setting
   today?: string; // the user's local date (YYYY-MM-DD)
@@ -174,7 +186,7 @@ export type ChatMessage = {
   answers: Answers | null; // the user's answers to the questions (or outline) before it
   outline: TripOutline | null; // the outline the agent asks the user to check
   plan: TripPlan | null; // the agent's plan
-  new_trip: boolean; // the user's first message after "New trip"; the agent starts afresh here
+  new_trip: boolean; // in older chats, the first message after "New trip"; the agent started afresh here
 };
 
 /** A saved conversation, for restoring the chat after a page reload. */
@@ -182,6 +194,13 @@ export type ChatThread = {
   messages: ChatMessage[];
   waiting: boolean; // the agent is waiting for answers to its questions
   details: TripDetails | null;
+};
+
+/** A saved chat as the sidebar lists it. */
+export type ChatSummary = {
+  id: string; // the thread_id
+  title: string; // the trip ("Skardu, 12 Dec") once the agent knows it, until then the first message
+  updated_at: string; // ISO date-time the last turn started
 };
 
 /** A step of the agent's work, shown in the activity panel while it runs. */
@@ -224,7 +243,7 @@ export type TripDetailsErrors = Partial<Record<TripDetailsField, string>>;
 export type Theme = "light" | "dark";
 
 /** One turn of the chat as sent to the API (the rest of ChatRequest is added by Chat). */
-export type ChatTurn = Pick<ChatRequest, "message" | "answers" | "retry" | "new_trip">;
+export type ChatTurn = Pick<ChatRequest, "message" | "answers" | "retry">;
 
 /** Where the current turn is: drives the activity panel, the error with "Try again", and the note after Stop. */
 export type ChatStatus =
@@ -235,3 +254,6 @@ export type ChatStatus =
 
 /** Result of the backend health check shown in the footer. */
 export type HealthStatus = { kind: "loading" } | { kind: "ok"; health: Health } | { kind: "error" };
+
+/** The saved chats in the sidebar. */
+export type ChatListStatus = { kind: "loading" } | { kind: "ok"; chats: ChatSummary[] } | { kind: "error" };

@@ -2,6 +2,7 @@
 
 import { useId, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
+import Folded from "@/components/Folded";
 import HotelNotes from "@/components/HotelNotes";
 import SourceLink from "@/components/SourceLink";
 import { duration, flightTime, money, shortDate } from "@/lib/format";
@@ -11,8 +12,8 @@ import type { Answers, Currency, FlightOption, HotelOption, TripOutline } from "
  * The trip's outline (where to stay, a theme per day), shown before the slow day-by-day planning
  * (human in the loop). With live prices, the user picks one of the hotels and flights found.
  * With `onSubmit` the card takes the decision (answers: outline "" = plan the days, text = the
- * change asked for; hotel and flight = the picks' places in the lists); without it, it shows the
- * decision made (`decision`, null = none yet).
+ * change asked for; hotel and flight = the picks' places in the lists); without it, it folds to one
+ * line with the decision made (`decision`, null = none yet), which opens to show the outline and picks.
  */
 export default function OutlineCard({
   outline,
@@ -41,14 +42,12 @@ export default function OutlineCard({
     onSubmit?.(answers);
   }
 
-  return (
-    <section className="rounded-3xl border border-accent/25 bg-surface p-6 sm:p-8">
-      <p className="text-sm font-medium text-accent">{active ? "Check the outline" : "Outline"}</p>
-      <h3 className="mt-2 font-wide text-2xl font-semibold">{trip.destination}</h3>
-      <p className="mt-1 text-muted">
-        {shortDate(trip.start_date)} to {shortDate(trip.end_date)}, {days} day{days === 1 ? "" : "s"}
-      </p>
-      <p className="mt-4 max-w-prose text-pretty">{overview.summary}</p>
+  const dates = `${shortDate(trip.start_date)} to ${shortDate(trip.end_date)}, ${days} day${days === 1 ? "" : "s"}`;
+
+  // What the outline holds: shown in full while it's being checked, and when the folded card is opened.
+  const body = (
+    <>
+      <p className="max-w-prose text-pretty">{overview.summary}</p>
 
       <div className="mt-6 grid gap-6 sm:grid-cols-2">
         <div className="min-w-0">
@@ -110,41 +109,57 @@ export default function OutlineCard({
         </div>
       )}
 
-      {active ? (
-        <form
-          className="mt-6 flex flex-col gap-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            submit();
-          }}
+    </>
+  );
+
+  if (!active) {
+    const outcome =
+      decision === null
+        ? "Not decided"
+        : decision.outline
+          ? `You asked: ${decision.outline}`
+          : "You planned the days from it";
+    return (
+      <Folded title={`Outline for ${trip.destination}`} note={`${dates}. ${outcome}`} done={decision !== null}>
+        {body}
+      </Folded>
+    );
+  }
+
+  return (
+    <section className="rounded-3xl border border-accent/25 bg-surface p-6 sm:p-8">
+      <p className="text-sm font-medium text-accent">Check the outline</p>
+      <h3 className="mt-2 font-wide text-2xl font-semibold">{trip.destination}</h3>
+      <p className="mt-1 text-muted">{dates}</p>
+      <div className="mt-4">{body}</div>
+
+      <form
+        className="mt-6 flex flex-col gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        <label htmlFor={id} className="text-sm text-muted">
+          Want something different? Say what to change, or plan the days as they are.
+        </label>
+        <input
+          id={id}
+          type="text"
+          autoComplete="off"
+          value={change}
+          onChange={(e) => setChange(e.target.value)}
+          placeholder="What to change (optional)"
+          className="rounded-xl border border-line bg-surface px-3.5 py-2.5 text-ink outline-none transition placeholder:text-muted/70 focus:border-accent focus:ring-4 focus:ring-accent/20"
+        />
+        <motion.button
+          type="submit"
+          whileTap={{ scale: 0.98 }}
+          className="cursor-pointer self-start rounded-xl bg-accent px-5 py-3 font-semibold text-on-accent transition-colors hover:bg-accent-hover focus-visible:ring-4 focus-visible:ring-accent/30 focus-visible:outline-none"
         >
-          <label htmlFor={id} className="text-sm text-muted">
-            Want something different? Say what to change, or plan the days as they are.
-          </label>
-          <input
-            id={id}
-            type="text"
-            autoComplete="off"
-            value={change}
-            onChange={(e) => setChange(e.target.value)}
-            placeholder="What to change (optional)"
-            className="rounded-xl border border-line bg-surface px-3.5 py-2.5 text-ink outline-none transition placeholder:text-muted/70 focus:border-accent focus:ring-4 focus:ring-accent/20"
-          />
-          <motion.button
-            type="submit"
-            whileTap={{ scale: 0.98 }}
-            className="cursor-pointer self-start rounded-xl bg-accent px-5 py-3 font-semibold text-on-accent transition-colors hover:bg-accent-hover focus-visible:ring-4 focus-visible:ring-accent/30 focus-visible:outline-none"
-          >
-            {change.trim() ? "Change the outline" : "Plan the days"}
-          </motion.button>
-        </form>
-      ) : (
-        decision !== null && (
-          <p className="mt-6 text-sm text-muted">
-            {decision.outline ? `You asked: ${decision.outline}` : "You planned the days from this outline."}
-          </p>
-        )
-      )}
+          {change.trim() ? "Change the outline" : "Plan the days"}
+        </motion.button>
+      </form>
     </section>
   );
 }

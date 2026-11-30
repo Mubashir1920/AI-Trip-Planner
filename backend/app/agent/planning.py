@@ -1,6 +1,6 @@
 """Planning: the outline (with the hotel and flight picked from live offers), the user's review of it,
 then the day-by-day plan; and replanning some days of a plan. A price keeps its source link only
-when research really found it."""
+when the web really gave it (research, or the price check)."""
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.types import interrupt
@@ -15,6 +15,7 @@ from app.agent.prompts import (
     describe_drive,
     describe_flight,
     describe_research,
+    describe_tickets,
     describe_trip,
 )
 from app.agent.state import TripState
@@ -25,11 +26,16 @@ from app.schemas import Accommodation, DayPlan, DayPlans, FlightOption, HotelOpt
 MIN_DAY_SHARE = 1 / 3
 
 
-def with_real_source[T: (Accommodation, PlanItem)](piece: T, state: TripState) -> T:
-    """Keeps a piece's source link only if it's one of the research findings: models make links up."""
+def web_sources(state: TripState) -> set[str]:
+    """The links a price may come from: the research findings, and the prices the price check found."""
     research = state.get("research")
-    found_by_research = research and any(finding.source_url == piece.source_url for finding in research.findings)
-    if not piece.source_url or found_by_research:
+    sources = {finding.source_url for finding in research.findings} if research else set()
+    return sources | {price.source_url for price in (state.get("price_checks") or {}).values() if price.source_url}
+
+
+def with_real_source[T: (Accommodation, PlanItem)](piece: T, state: TripState) -> T:
+    """Keeps a piece's source link only if the web gave it: models make links up."""
+    if not piece.source_url or piece.source_url in web_sources(state):
         return piece
     return piece.model_copy(update={"source_url": ""})
 
@@ -77,9 +83,11 @@ def outline_trip(state: TripState) -> TripState:
     picked_hotel = previous_pick_or_first(hotel_options, state.get("picked_hotel"))
     picked_flight = previous_pick_or_first(flight_options, state.get("picked_flight"))
 
-    # What the model gets: the trip, what research found, the flight or the drive, the hotel, and a change the user asked for.
+    # What the model gets: the trip, what research found, the flight, the drive or the tickets, the hotel, and a change
+    # the user asked for.
     request = describe_trip(trip, state.get("cost_breakdown")) + describe_research(state.get("research"))
     request += describe_flight(picked_flight) + describe_drive(state.get("drive"), trip.currency)
+    request += describe_tickets(state.get("tickets"), trip.currency)
     if picked_hotel:
         request += f"\n\nWhere they stay, picked from live prices: {picked_hotel.name}, {picked_hotel.nightly_cost:g} {trip.currency} a night."
     if state.get("outline_change_request"):
@@ -146,24 +154,27 @@ def plan_days(state: TripState) -> TripState:
     announce("plan_days")
     trip, overview = state["trip"], state["overview"]
 
-    # What the days may cost: what the plan may cost minus the stay and the drive (at least a third of it).
-    # A budget the model guessed is no limit: the days are then the cheapest realistic ones.
+    # What the days may cost: what the plan may cost minus the stay and the journey there when it's priced
+    # (the drive or the tickets), at least a third of it. A budget the model guessed is no limit: the days are
+    # then the cheapest realistic ones.
     _, max_spend = state["spending_range"]  # the budget, or less when the user asked for a cheaper plan
-    drive = state.get("drive")
+    drive, tickets = state.get("drive"), state.get("tickets")
     if max_spend is None:
         spend_rule = DAYS_SPEND_MINIMUM
     else:
-        fixed_costs = overview.accommodation.nightly_cost * trip.nights + (drive.cost if drive else 0)
+        journey_cost = (drive.cost if drive else 0) + (tickets.cost if tickets else 0)
+        fixed_costs = overview.accommodation.nightly_cost * trip.nights + journey_cost
         days_budget = max(max_spend - fixed_costs, max_spend * MIN_DAY_SHARE)
-        fixed = "the stay and the drive" if drive else "the stay"
+        fixed = "the stay and the journey there and back" if journey_cost else "the stay"
         spend_rule = DAYS_SPEND_LIMIT.format(spend=days_budget, currency=trip.currency, fixed=fixed)
 
-    # What the model gets: the trip, where they stay, the flight or the drive, the day themes, and research.
+    # What the model gets: the trip, where they stay, the flight, the drive or the tickets, the day themes, and research.
     day_themes = "\n".join(f"Day {theme.day}: {theme.title}" for theme in overview.day_themes[: trip.days])
     conversation: list[AnyMessage] = [
         HumanMessage(
             f"{describe_trip(trip, state.get('cost_breakdown'))}\nStaying in: {overview.accommodation.area}"
-            f"{describe_flight(state.get('picked_flight'))}{describe_drive(drive, trip.currency)}\n\nDays:\n{day_themes}"
+            f"{describe_flight(state.get('picked_flight'))}{describe_drive(drive, trip.currency)}"
+            f"{describe_tickets(tickets, trip.currency)}\n\nDays:\n{day_themes}"
             + describe_research(state.get("research"))
         )
     ]
@@ -198,7 +209,7 @@ def replan_days(state: TripState) -> TripState:
         DayPlans,
         REDO_DAYS_PROMPT.format(currency=trip.currency, numbers=", ".join(map(str, day_numbers))),
         f"{describe_trip(trip)}\nStaying in: {state['overview'].accommodation.area}"
-        f"{describe_drive(state.get('drive'), trip.currency)}\n\n"
+        f"{describe_drive(state.get('drive'), trip.currency)}{describe_tickets(state.get('tickets'), trip.currency)}\n\n"
         f"The plan:\n{DayPlans(days=state['day_plans']).model_dump_json()}\n\n"
         f"The traveler asks: {state['messages'][-1].content}" + describe_research(state.get("research")),
         failure_message,

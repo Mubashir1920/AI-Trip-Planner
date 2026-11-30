@@ -12,6 +12,7 @@ from app.schemas import (
     Drive,
     FlightOption,
     Research,
+    Tickets,
     TripDetails,
     TripRequest,
     WebResult,
@@ -30,6 +31,11 @@ Calendar (copy dates from here instead of counting days yourself):
 Read the conversation and work out the trip so far. For each value, use the latest thing the user said.
 When there's a trip as last planned, copy its values exactly, dates included, except the ones the latest
 message changes. Don't work out vague dates ("end of November") again.
+- destination: the place as the user wrote it (or as fixed in Trip details), even when it looks misspelt: never
+  correct it yourself. Set destination_unrecognised to true when it isn't a real place you know (a city, town, area
+  or country) or looks misspelt, and put the real place you think they meant in destination_suggestion ("Muree":
+  "Murree"). Once the agent has asked "Did you mean X?", the answer decides: a yes means the destination is X,
+  a place the user names instead is the destination, and "the name is right" keeps it as written.
 - Amounts are in {currency}. If the user gives an amount in another currency, convert it to {currency} at a rough current rate.
 - Work out dates from the calendar. If the user names a period but no day ("next week", "next month",
   "early December"), start on its first day: Monday for a week, Saturday for a weekend, the 1st for a month
@@ -86,6 +92,7 @@ FALLBACK_QUESTIONS: dict[CheckedField, str] = {
     "budget": "What's your total budget in {currency}? If you're not sure, I'll plan for the minimum the trip needs.",
     "getting_there": "Which city are you starting from, and how are you getting there?",
     "journey": "Could you add a few days, or get there a faster way?",  # after a reason with the hours
+    "place": "If the name is right, just say so.",  # after "I couldn't find a place called X. Did you mean Y?"
 }
 
 # ---- Research (web search results → facts with sources) ----
@@ -104,6 +111,29 @@ FUEL_PRICE_PROMPT = """From the web search results, what does a litre of petrol 
 from (today is {today}). A price without a date counts only when no result gives a dated one. Convert other
 currencies at a rough current rate. date is the day the price applies from. source_url is the URL of the result
 you used."""
+
+FARE_PROMPT = """From the web search results, what does one adult {mode} ticket from {origin} to {destination} cost, one
+way, in {currency}? Use a standard seat on a regular service, not a luxury or sleeper class. Fares change: prefer
+the latest, and an operator's or booking site's fare over a travel planner's rough range. When no {mode} goes the
+whole way, add up the legs (to the nearest city, then a local bus or van on) and name them in route. For a range,
+use the middle. Convert other currencies at a rough current rate. source_url is the URL of the result the fare (or
+its longest leg) comes from, and quote the words in that result the fare comes from, copied exactly in one piece."""
+
+PRICES_PROMPT = """You read prices from web search results. The items below are part of a trip to {destination} for
+{travelers}. Each search comes with its results and the items to price from them. For each item, give what its
+search's results say it costs, in {currency}; convert other currencies at a rough current rate.
+- per is "person" for a price each person pays (a meal, a ticket, an entry fee), "group" for one price for everyone
+  (a taxi, a jeep, a boat ride).
+- Use the price that fits the item as described: a roadside breakfast isn't a hotel buffet, and a dinner at a nice
+  restaurant isn't a plate at a dhaba. For a range, use the middle.
+- A ticket, fare or entry fee must be for that place or route in {destination}. For a meal, a typical price for that
+  kind of meal in {destination} counts, or when the results have none, in its region or country.
+- When the results give no price for it, price is 0 and source_url is "": never invent one. A tour package, a price
+  for another place, or a list of every town's fares alike doesn't count.
+- source_url is the URL of the result the price comes from, and quote the words in that result it comes from, copied
+  exactly in one piece, never shortened with "..." (e.g. "PKR 300-700 for a basic breakfast"). A price worked out
+  from another result's words needs that result's URL.
+Return one entry per item, with its number."""
 
 RESEARCH_PROMPT = """You turn web search results into short findings for planning a trip. Amounts are in
 {currency}; convert other currencies at a rough current rate.
@@ -162,7 +192,7 @@ as food items, and local transport where needed. Where they stay is priced alrea
 Match transport to how the group travels: with their own car, plan fuel and parking instead of taxis.
 When they go by road or train, the journey there and home are transport items on the travel days in the
 themes (for a short journey, the start of day 1 and the end of the last day), priced for the whole group
-(fuel for each car, or a ticket for each person), unless the drive is priced already. A travel day holds only the
+(fuel for each car, or a ticket for each person), unless the journey there is priced already. A travel day holds only the
 journey, meals and short stops.
 When their flight is given, plan the first day from when it lands, with a taxi or transfer from the airport.
 {spend_rule}"""
@@ -183,7 +213,8 @@ Adjust an already-planned trip. It costs {total:g} {currency} and should cost ab
 {direction}
 Make the smallest changes that get there: a few items or the place to stay, not everything.{keep_hotel}
 To change what an item costs, change what it is (a cheaper or nicer restaurant, a free sight instead of a paid one):
-never the same item at a new price. Keep the prices that come from research.
+never the same item at a new price. Replace items rather than add more: each day keeps one breakfast, one lunch and
+one dinner. Keep every price that has a source_url: it comes from the web.
 Keep the same {days} days with their day numbers and themes, and the journey there and back.
 Return where to stay and every day in full, each item priced for the whole group."""
 
@@ -297,6 +328,17 @@ def describe_flight(flight: FlightOption | None) -> str:
     if not flight:
         return ""
     return f"\nTheir flight there lands at {flight.arrives} (local time); the flight home is on the last day."
+
+
+def describe_tickets(tickets: Tickets | None, currency: str) -> str:
+    """The bus or train there and back when it's priced already."""
+    if not tickets:
+        return ""
+    route = f", {tickets.route}" if tickets.route else ""
+    return (
+        f"\nThe {tickets.mode} there and back is priced already ({tickets.cost:g} {currency} for a ticket each way for "
+        f"each traveler{route}): never list it as an item."
+    )
 
 
 def describe_drive(drive: Drive | None, currency: str) -> str:

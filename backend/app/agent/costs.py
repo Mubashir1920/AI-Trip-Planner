@@ -14,6 +14,7 @@ from app.agent.prompts import (
     REBALANCE_PROMPT,
     describe_drive,
     describe_research,
+    describe_tickets,
     describe_trip,
 )
 from app.agent.state import TripState
@@ -27,7 +28,9 @@ MAX_REBALANCES = 2
 
 def add_up_costs(state: TripState) -> TripState:
     announce("add_up_costs")
-    costs = calculate_budget(state["trip"], state["overview"].accommodation, state["day_plans"], state.get("drive"))
+    costs = calculate_budget(
+        state["trip"], state["overview"].accommodation, state["day_plans"], state.get("drive"), state.get("tickets")
+    )
     return {"cost_breakdown": costs}
 
 
@@ -47,7 +50,8 @@ def fit_score(total: float, max_spend: float) -> tuple[bool, float]:
 
 def rebalance_costs(state: TripState) -> TripState:
     announce("rebalance_costs")
-    trip, overview, costs, drive = state["trip"], state["overview"], state["cost_breakdown"], state.get("drive")
+    trip, overview, costs = state["trip"], state["overview"], state["cost_breakdown"]
+    drive, tickets = state.get("drive"), state.get("tickets")
     hotel_is_picked = state.get("picked_hotel") is not None  # a hotel picked from live prices stays
     count_update = {"rebalance_count": state.get("rebalance_count", 0) + 1}
 
@@ -65,12 +69,13 @@ def rebalance_costs(state: TripState) -> TripState:
         keep_hotel=KEEP_PICKED_HOTEL if hotel_is_picked else "",
     )
 
-    # What the model gets: the trip, the drive, the costs by category, the whole plan, and research.
+    # What the model gets: the trip, the drive or the tickets, the costs by category, the whole plan, and research.
     current_plan = RebalancedPlan(accommodation=overview.accommodation, days=state["day_plans"])
-    drive_cost = f"the drive {costs.drive:g} (fixed), " if drive else ""
+    journey_cost = f"the drive {costs.drive:g} (fixed), " if drive else ""
+    journey_cost += f"the {tickets.mode} tickets {costs.tickets:g} (fixed), " if tickets else ""
     request = (
-        f"{describe_trip(trip)}{describe_drive(drive, trip.currency)}\n\nCosts now: stay {costs.accommodation:g}, "
-        f"{drive_cost}food {costs.food:g}, activities {costs.activities:g}, transport {costs.transport:g}.\n\n"
+        f"{describe_trip(trip)}{describe_drive(drive, trip.currency)}{describe_tickets(tickets, trip.currency)}"
+        f"\n\nCosts now: stay {costs.accommodation:g}, {journey_cost}food {costs.food:g}, activities {costs.activities:g}, transport {costs.transport:g}.\n\n"
         f"The plan:\n{current_plan.model_dump_json()}" + describe_research(state.get("research"))
     )
 
@@ -86,7 +91,7 @@ def rebalance_costs(state: TripState) -> TripState:
     new_days = with_real_sources(rebalanced.days[: trip.days], state)
 
     # Keep it only if it has every day and fits better (models overshoot).
-    new_total = calculate_budget(trip, new_stay, new_days, drive).total
+    new_total = calculate_budget(trip, new_stay, new_days, drive, tickets).total
     if len(new_days) < trip.days or fit_score(new_total, max_spend) >= fit_score(costs.total, max_spend):
         return count_update
     return {**count_update, "overview": overview.model_copy(update={"accommodation": new_stay}), "day_plans": new_days}
@@ -94,13 +99,13 @@ def rebalance_costs(state: TripState) -> TripState:
 
 def send_plan(state: TripState) -> TripState:
     trip, overview, costs = state["trip"], state["overview"], state["cost_breakdown"]
-    picked_flight, drive = state.get("picked_flight"), state.get("drive")
+    picked_flight, drive, tickets = state.get("picked_flight"), state.get("drive"), state.get("tickets")
 
     # A budget the model guessed becomes the plan's own total: the minimum this trip needs.
     state_update: TripState = {}
     if trip.budget_is_estimate:
         trip = trip.model_copy(update={"budget": costs.total})
-        costs = calculate_budget(trip, overview.accommodation, state["day_plans"], drive)
+        costs = calculate_budget(trip, overview.accommodation, state["day_plans"], drive, tickets)
         state_update = {"trip": trip, "cost_breakdown": costs}
 
     # The full plan, for the plan view.
@@ -111,6 +116,7 @@ def send_plan(state: TripState) -> TripState:
         hotel=state.get("picked_hotel"),
         flight=picked_flight,
         drive=drive,
+        tickets=tickets,
     )
 
     def money(amount: float) -> str:

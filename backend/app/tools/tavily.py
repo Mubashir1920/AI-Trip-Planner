@@ -40,19 +40,27 @@ def search(query: str, recent: bool = False) -> list[WebResult]:
     ]
 
 
-def search_all(queries: list[tuple[str, bool]]) -> list[WebResult]:
-    """Runs the searches (query, recent) at the same time. A search that fails is skipped; the
-    same page found by two searches is kept once."""
+def search_each(queries: list[tuple[str, bool]]) -> list[list[WebResult]]:
+    """Runs the searches (query, recent) at the same time: each one's results, in order ([] for a
+    search that failed)."""
     # Start every search at once, then wait for them all.
     with ThreadPoolExecutor(max_workers=len(queries)) as pool:
         pending_searches = [pool.submit(search, query, recent) for query, recent in queries]
 
-    # Collect the results by URL, so a page found twice is kept once.
-    results_by_url: dict[str, WebResult] = {}
+    found: list[list[WebResult]] = []
     for pending in pending_searches:
         try:
-            for result in pending.result():
-                results_by_url.setdefault(result.url, result)
+            found.append(pending.result())
         except Exception:
-            continue  # this search failed; the others still count
+            found.append([])  # this search failed; the others still count
+    return found
+
+
+def search_all(queries: list[tuple[str, bool]]) -> list[WebResult]:
+    """Runs the searches (query, recent) at the same time, all their results together. A search that
+    fails is skipped; the same page found by two searches is kept once."""
+    results_by_url: dict[str, WebResult] = {}
+    for results in search_each(queries):
+        for result in results:
+            results_by_url.setdefault(result.url, result)
     return list(results_by_url.values())

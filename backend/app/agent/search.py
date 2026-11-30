@@ -1,7 +1,8 @@
 """What the web says about a trip: the travel time and road distance (for understand_request),
 research with links (Tavily), live hotel and flight offers (SerpApi) with what travelers say about the
-hotels (Tavily), and today's petrol price for a drive in their own car (Tavily). research_trip,
-find_hotels, find_flights and find_fuel_price run at the same time.
+hotels (Tavily), today's petrol price for a drive in their own car (Tavily), and the fare for a bus or
+train there (Tavily). research_trip, find_hotels, find_flights, find_fuel_price and find_fare run at the
+same time.
 
 Each is optional: without its key, or when a search fails, that part is left out and the plan uses
 the models' estimates. The same trip isn't searched twice (the *_searched_for keys)."""
@@ -9,12 +10,14 @@ the models' estimates. The same trip isn't searched twice (the *_searched_for ke
 import logging
 import re
 from datetime import date
+from typing import Literal
 
 from langchain_core.runnables import RunnableConfig
 
-from app.agent.common import PlannerError, announce, ask_llm
+from app.agent.common import PlannerError, announce, ask_llm, quoted_in
 from app.agent.prompts import (
     AIRPORTS_PROMPT,
+    FARE_PROMPT,
     FUEL_PRICE_PROMPT,
     JOURNEY_PROMPT,
     RESEARCH_PROMPT,
@@ -23,8 +26,8 @@ from app.agent.prompts import (
     describe_trip,
 )
 from app.agent.state import TripState
-from app.budget import price_drive
-from app.schemas import Airports, FuelPrice, HotelOption, HotelReviews, JourneyTime, Research, TripRequest
+from app.budget import price_drive, price_tickets
+from app.schemas import Airports, Fare, FuelPrice, HotelOption, HotelReviews, JourneyTime, Research, TripRequest
 from app.tools import serpapi, tavily
 
 logger = logging.getLogger(__name__)
@@ -48,6 +51,16 @@ def travel_mode(transport: str) -> str:
     if any(word in text for word in ("fly", "flight", "plane")):
         return "by air"
     return "by train" if "train" in text else "by road"
+
+
+def public_transport(trip: TripRequest) -> Literal["bus", "train"] | None:
+    """The bus or train the group takes there; None for their own car, a flight, a hired car or when unknown."""
+    text = trip.transport.lower()
+    if trip.cars or travel_mode(trip.transport) == "by air":
+        return None
+    if "train" in text:
+        return "train"
+    return "bus" if any(word in text for word in ("bus", "coach", "coaster", "public transport")) else None
 
 
 # ---- Travel time: understand_request asks about a journey that leaves no time there ----
@@ -101,7 +114,9 @@ def research_queries(trip: TripRequest) -> list[tuple[str, bool]]:
     queries = [
         (f"{place} best areas to stay hotel guesthouse price per night {year}", False),
         (f"{place} top things to do entry fee ticket price {year}", False),
-        (f"{place} food prices meal cost restaurants", False),
+        # Not "{place} food prices": for Murree that finds talk about prices without any, and "Murree price" the
+        # brewery's shares. This finds travel budget guides with meal prices.
+        (f"cost of food in {place} per day for tourists", False),
         (f"{place} local transport taxi fare", False),
     ]
     # Road trips also need the road news (only recent: it goes stale). The petrol price is find_fuel_price's.
@@ -303,3 +318,44 @@ def find_fuel_price(state: TripState, config: RunnableConfig) -> TripState:
     except ValueError:
         fuel = fuel.model_copy(update={"date": ""})
     return {"drive": price_drive(trip, fuel), "fuel_searched_for": trip_key}
+
+
+# ---- The bus or train: a ticket each way for every traveler, at the fare on the web ----
+
+
+def find_fare(state: TripState) -> TripState:
+    """The fare for the bus or train there, when the group takes one, and the tickets there and back
+    worked out from it in Python. Without it the planner prices the journey as an item."""
+    trip = state["trip"]
+    mode = public_transport(trip)
+
+    # Priced already this month for this journey and group: keep it.
+    trip_key = f"{trip.origin}|{trip.destination}|{mode}|{trip.travelers}|{trip.currency}|{trip.start_date:%Y-%m}".lower()
+    if state.get("fare_searched_for") == trip_key:
+        return {}
+    no_tickets = {"tickets": None, "fare_searched_for": ""}
+    if not (mode and trip.origin and tavily.configured()):
+        return no_tickets
+
+    # Search the fare, and let the model read it out (adding up the legs when no service goes the whole way).
+    # Gemini, like the petrol price: Groq's tokens go to reading the request and the journey time.
+    announce("find_fare")
+    try:
+        search_results = tavily.search(f"{trip.origin} to {trip.destination} {mode} fare ticket price {trip.start_date.year}")
+        fare = ask_llm(
+            Fare,
+            FARE_PROMPT.format(mode=mode, origin=trip.origin, destination=trip.destination, currency=trip.currency),
+            describe_search_results(search_results),
+            "The fare lookup failed.",
+            primary="gemini",
+        )
+    except Exception:
+        logger.warning("Fare lookup failed", exc_info=True)
+        return no_tickets
+
+    # Use it only when it names a fare, its source is one of the results (not made up), and the words it comes
+    # from are in that result.
+    source = next((result for result in search_results if result.url == fare.source_url), None)
+    if fare.fare <= 0 or not source or not quoted_in(fare.quote, f"{source.title}\n{source.content}"):
+        return no_tickets
+    return {"tickets": price_tickets(trip, mode, fare), "fare_searched_for": trip_key}

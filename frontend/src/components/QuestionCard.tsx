@@ -2,13 +2,15 @@
 
 import { useId, useState } from "react";
 import { motion } from "motion/react";
+import Folded from "@/components/Folded";
 import type { Answers, Question } from "@/lib/types";
 
 /**
  * The agent's questions (human in the loop): what it must know to plan, plus any of its own (how
  * they travel, who's going), in its own words; the user types each answer. Leaving one blank is
  * fine; for the budget, the agent then plans for the minimum.
- * With `onSubmit` the card takes answers; without it, it shows the answers given (or none).
+ * With `onSubmit` the card takes answers; without it, it folds to one line that opens to show the
+ * answers given (or none).
  */
 export default function QuestionCard({
   questions,
@@ -21,49 +23,63 @@ export default function QuestionCard({
 }) {
   const id = useId();
   const [values, setValues] = useState<Answers>({});
-  const active = Boolean(onSubmit) && !answers;
+
+  if (!onSubmit || answers) {
+    const count = `${questions.length} question${questions.length === 1 ? "" : "s"}`;
+    const given = questions.map((q) => answers?.[q.field]?.trim()).filter(Boolean);
+    return (
+      <Folded
+        title={answers ? `Answered ${count}` : `${count}, not answered`}
+        note={given.join(", ")}
+        done={Boolean(answers)}
+      >
+        <ol className="flex flex-col gap-4">
+          {questions.map((q) => (
+            <li key={q.field} className="flex flex-col gap-1">
+              <p className="font-medium text-pretty">{q.text}</p>
+              <p className="text-muted">{answers?.[q.field]?.trim() || "No answer"}</p>
+            </li>
+          ))}
+        </ol>
+      </Folded>
+    );
+  }
 
   return (
     <section className="rounded-3xl border border-accent/25 bg-surface p-6 sm:p-8">
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          onSubmit?.(values);
+          onSubmit(values);
         }}
       >
-        <p className="text-sm font-medium text-accent">{active ? "A few details first" : "Asked"}</p>
+        <p className="text-sm font-medium text-accent">A few details first</p>
         <ol className="mt-4 flex flex-col gap-5">
           {questions.map((q, i) => (
             <li key={q.field} className="flex flex-col gap-2">
               <label htmlFor={`${id}-${q.field}`} className="font-medium text-pretty">
                 {q.text}
               </label>
-              {active ? (
-                <input
-                  id={`${id}-${q.field}`}
-                  type="text"
-                  autoFocus={i === 0}
-                  autoComplete="off"
-                  value={values[q.field] ?? ""}
-                  onChange={(e) => setValues((v) => ({ ...v, [q.field]: e.target.value }))}
-                  placeholder="Type your answer"
-                  className="rounded-xl border border-line bg-surface px-3.5 py-2.5 text-ink outline-none transition placeholder:text-muted/70 focus:border-accent focus:ring-4 focus:ring-accent/20"
-                />
-              ) : (
-                <p className="text-muted">{answers?.[q.field]?.trim() || "No answer"}</p>
-              )}
+              <input
+                id={`${id}-${q.field}`}
+                type="text"
+                autoFocus={i === 0}
+                autoComplete="off"
+                value={values[q.field] ?? ""}
+                onChange={(e) => setValues((v) => ({ ...v, [q.field]: e.target.value }))}
+                placeholder="Type your answer"
+                className="rounded-xl border border-line bg-surface px-3.5 py-2.5 text-ink outline-none transition placeholder:text-muted/70 focus:border-accent focus:ring-4 focus:ring-accent/20"
+              />
             </li>
           ))}
         </ol>
-        {active && (
-          <motion.button
-            type="submit"
-            whileTap={{ scale: 0.98 }}
-            className="mt-6 cursor-pointer rounded-xl bg-accent px-5 py-3 font-semibold text-on-accent transition-colors hover:bg-accent-hover focus-visible:ring-4 focus-visible:ring-accent/30 focus-visible:outline-none"
-          >
-            Send answers
-          </motion.button>
-        )}
+        <motion.button
+          type="submit"
+          whileTap={{ scale: 0.98 }}
+          className="mt-6 cursor-pointer rounded-xl bg-accent px-5 py-3 font-semibold text-on-accent transition-colors hover:bg-accent-hover focus-visible:ring-4 focus-visible:ring-accent/30 focus-visible:outline-none"
+        >
+          Send answers
+        </motion.button>
       </form>
     </section>
   );

@@ -1,6 +1,6 @@
 """Request/response shapes shared by the API and the chat graph."""
 
-from datetime import date
+from datetime import date, datetime
 from typing import Literal, Self
 
 from pydantic import BaseModel, Field, ValidationInfo, model_validator
@@ -13,8 +13,8 @@ Currency = Literal["USD", "EUR", "GBP", "PKR", "AED", "SAR", "INR", "TRY", "JPY"
 # (where they start, how they travel) is asked once a trip: a skipped answer plans without the journey.
 RequiredField = Literal["destination", "dates", "travelers", "budget", "getting_there"]
 # What Python checks before planning, and asks about when the check fails: the required values,
-# and a journey that leaves time at the destination.
-CheckedField = RequiredField | Literal["journey"]
+# a journey that leaves time at the destination, and a destination that's a place the model knows.
+CheckedField = RequiredField | Literal["journey", "place"]
 
 # How much of an existing plan a message changes: a new plan, some days, cheaper, or a new budget.
 Change = Literal["new", "days", "cheaper", "budget"]
@@ -105,6 +105,13 @@ class Intake(BaseModel):
     Unknown values are "" or 0 (not null), which every provider's structured output supports."""
 
     destination: str = Field(description='City or country, e.g. "Istanbul". "" if not known yet')
+    destination_unrecognised: bool = Field(
+        description="True when the destination isn't a real place you know, or looks misspelt"
+    )
+    destination_suggestion: str = Field(
+        description='When destination_unrecognised: the real place you think the user meant, e.g. "Murree" for "Muree". '
+        '"" otherwise'
+    )
     start_date: str = Field(description='First day, YYYY-MM-DD. "" if not known yet')
     end_date: str = Field(description='Last day, YYYY-MM-DD. "" if not known yet')
     travelers: int = Field(description="Total people traveling, including the user. 0 if not known yet")
@@ -166,6 +173,47 @@ class FuelPrice(BaseModel):
     )
     date: str = Field(description='The day that price applies from, YYYY-MM-DD. "" if the result gives no date')
     source_url: str = Field(description='The URL of the result the price comes from. "" if none')
+
+
+class Fare(BaseModel):
+    """Output of the fare lookup: a bus or train ticket there, from web search results."""
+
+    fare: float = Field(
+        description="One adult ticket, one way, the whole way there, in the trip currency. 0 if the results don't say"
+    )
+    route: str = Field(
+        description='The service and its legs, e.g. "Daewoo Express to Islamabad, then a van to Murree". "" if none'
+    )
+    source_url: str = Field(description='The URL of the result the fare comes from. "" if none')
+    quote: str = Field(
+        description='The words in that result the fare comes from, copied exactly, e.g. "Lahore to Murree Rs 2,100". '
+        '"" if none'
+    )
+
+
+class WebPrice(BaseModel):
+    """What a plan item costs according to the web (the price check), kept so it isn't searched again."""
+
+    price: float = Field(description="What the results say it costs, in the trip currency. 0 if they give no price for it")
+    per: Literal["person", "group"] = Field(
+        description='"person" for a price each person pays (a meal, a ticket, an entry fee); '
+        '"group" for one price for everyone (a taxi or jeep, a boat)'
+    )
+    source_url: str = Field(description='The URL of the result the price comes from. "" if none')
+
+
+class FoundPrice(WebPrice):
+    item: int = Field(description="The item's number in the list")
+    quote: str = Field(
+        description='The words in that result the price comes from, copied exactly, e.g. "PKR 300-700 for a basic '
+        'breakfast". "" if none'
+    )
+
+
+class FoundPrices(BaseModel):
+    """Output of the price check: what each item costs, from the web search results for it."""
+
+    prices: list[FoundPrice]
 
 
 class Finding(BaseModel):
@@ -328,9 +376,22 @@ class Drive(BaseModel):
     price_source: str  # the web page the petrol price comes from
 
 
+class Tickets(BaseModel):
+    """The bus or train there and back, a ticket each way for every traveler, worked out from the fare found
+    on the web (price_tickets() in budget.py)."""
+
+    mode: Literal["bus", "train"]
+    route: str  # the service and its legs, as the source gives them; "" when it doesn't say
+    fare: float  # one adult ticket, one way, trip currency
+    travelers: int
+    cost: float  # there and back, everyone, trip currency
+    source: str  # the web page the fare comes from
+
+
 class BudgetBreakdown(BaseModel):
     accommodation: float
     drive: float = 0  # the drive there and back (Drive.cost); 0 without one, and in plans made before it
+    tickets: float = 0  # the bus or train there and back (Tickets.cost); 0 without them, and in plans made before
     food: float
     activities: float
     transport: float
@@ -349,6 +410,7 @@ class TripPlan(BaseModel):
     hotel: HotelOption | None = None  # the picked hotel when the stay is a live price
     flight: FlightOption | None = None  # the picked flight; not part of the budget
     drive: Drive | None = None  # the drive there and back when it's worked out from web prices
+    tickets: Tickets | None = None  # the bus or train there and back when it's worked out from the fare on the web
 
 
 class Question(BaseModel):
@@ -388,3 +450,11 @@ class ChatThread(BaseModel):
     messages: list[ChatMessage]
     waiting: bool  # True while the agent waits for answers to its questions
     details: TripDetails | None
+
+
+class ChatSummary(BaseModel):
+    """A saved chat as the sidebar lists it."""
+
+    id: str  # the thread_id
+    title: str  # the trip ("Skardu, 12 Dec") once the agent knows it, until then the first message
+    updated_at: datetime  # when the last turn started

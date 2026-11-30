@@ -3,7 +3,7 @@
 import { useRef } from "react";
 import HotelNotes from "@/components/HotelNotes";
 import SourceLink from "@/components/SourceLink";
-import type { BudgetBreakdown, DayPlan, Drive, FlightOption, PlanItem, TripPlan } from "@/lib/types";
+import type { BudgetBreakdown, DayPlan, Drive, FlightOption, PlanItem, Tickets, TripPlan } from "@/lib/types";
 import { duration, flightTime, money, shortDate } from "@/lib/format";
 
 const TIMES: PlanItem["time_of_day"][] = ["morning", "afternoon", "evening"];
@@ -32,9 +32,9 @@ function printPlan(plan: HTMLElement, title: string) {
   window.print();
 }
 
-/** The finished plan: overview, budget, where to stay, flights or the drive, each day, tips. */
+/** The finished plan: overview, budget, where to stay, flights, the drive or the bus or train tickets, each day, tips. */
 export default function PlanView({ plan }: { plan: TripPlan }) {
-  const { trip, itinerary, budget, hotel, flight, drive } = plan;
+  const { trip, itinerary, budget, hotel, flight, drive, tickets } = plan;
   const root = useRef<HTMLDivElement>(null);
   const days = itinerary.days.length;
   const cur = trip.currency;
@@ -78,6 +78,7 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
           live={live}
           sourced={sourced}
           driven={Boolean(drive)}
+          ticketed={Boolean(tickets)}
           flight={flight}
           travelers={trip.travelers}
           currency={cur}
@@ -99,6 +100,7 @@ export default function PlanView({ plan }: { plan: TripPlan }) {
 
       {flight && <FlightCard flight={flight} travelers={trip.travelers} currency={cur} />}
       {drive && <DriveCard drive={drive} from={trip.origin} to={trip.destination} currency={cur} />}
+      {tickets && <TicketsCard tickets={tickets} from={trip.origin} to={trip.destination} currency={cur} />}
 
       {itinerary.days.map((day) => (
         <DayCard key={day.day} day={day} date={shortDate(trip.start_date, day.day - 1)} currency={cur} />
@@ -125,6 +127,7 @@ function BudgetSummary({
   live,
   sourced,
   driven,
+  ticketed,
   flight,
   travelers,
   currency,
@@ -135,6 +138,7 @@ function BudgetSummary({
   live: boolean; // the stay is a live hotel price
   sourced: boolean; // some prices come from web research
   driven: boolean; // the drive there and back is worked out from today's petrol price
+  ticketed: boolean; // the bus or train there and back is worked out from the fare on the web
   flight: FlightOption | null; // shown apart: the budget doesn't cover flights
   travelers: number;
   currency: string;
@@ -146,12 +150,16 @@ function BudgetSummary({
     ? `The stay is a live price from Google Hotels; other ${others}.`
     : sourced
       ? "Prices with a link come from web research; the rest are AI estimates. None are live quotes."
-      : `${driven ? "Other" : "All"} prices are AI estimates, not live quotes.`;
-  const driveNote = driven ? "The drive is worked out from the road distance and today's petrol price. " : "";
+      : `${driven || ticketed ? "Other" : "All"} prices are AI estimates, not live quotes.`;
+  const journeyNote = driven
+    ? "The drive is worked out from the road distance and today's petrol price. "
+    : ticketed
+      ? "The tickets there and back are worked out from the fare on the web. "
+      : "";
 
   const rows: [string, number][] = [
     ["Stay", budget.accommodation],
-    ...(budget.drive > 0 ? [["Getting there", budget.drive] as [string, number]] : []),
+    ...(budget.drive + budget.tickets > 0 ? [["Getting there", budget.drive + budget.tickets] as [string, number]] : []),
     ["Food", budget.food],
     ["Activities", budget.activities],
     ["Transport", budget.transport],
@@ -199,7 +207,7 @@ function BudgetSummary({
         ))}
       </dl>
       <p className="mt-4 text-xs text-muted">
-        {driveNote}
+        {journeyNote}
         {note}
       </p>
     </section>
@@ -279,6 +287,37 @@ function DriveCard({ drive, from, to, currency }: { drive: Drive; from: string; 
   );
 }
 
+function TicketsCard({ tickets, from, to, currency }: { tickets: Tickets; from: string; to: string; currency: string }) {
+  const mode = tickets.mode === "bus" ? "Bus" : "Train";
+  const people = `${tickets.travelers} traveler${tickets.travelers === 1 ? "" : "s"}`;
+  return (
+    <section className="rounded-3xl bg-surface p-6 sm:p-8">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h3 className="font-wide text-lg font-semibold">Getting there</h3>
+        <p className="text-sm text-muted">Worked out from the fare on the web</p>
+      </div>
+      <div className="mt-3 flex flex-wrap justify-between gap-x-6 gap-y-2">
+        <div className="min-w-0">
+          <p className="text-xl font-semibold text-pretty">
+            {mode} {from} to {to} and back
+          </p>
+          <p className="mt-1 text-muted text-pretty">
+            {tickets.route && `${tickets.route} · `}a ticket each way for {people}
+          </p>
+        </div>
+        <div className="shrink-0 sm:text-right">
+          <p className="font-wide text-2xl font-semibold tabular-nums">{money(tickets.cost, currency)}</p>
+          <p className="text-sm text-muted">tickets, there and back</p>
+        </div>
+      </div>
+      <p className="mt-4 text-sm text-muted">
+        <span className="tabular-nums">{money(tickets.fare, currency)}</span> a ticket, one way ·{" "}
+        <SourceLink url={tickets.source} />
+      </p>
+    </section>
+  );
+}
+
 function DayCard({ day, date, currency }: { day: DayPlan; date: string; currency: string }) {
   return (
     <section className="rounded-3xl bg-surface p-6 sm:p-8">
@@ -301,7 +340,14 @@ function DayCard({ day, date, currency }: { day: DayPlan; date: string; currency
                       <p className="font-medium">{item.title}</p>
                       <p className="text-sm text-muted">{item.description}</p>
                       <p className="mt-0.5 text-xs text-muted">
-                        {CATEGORY_LABEL[item.category]} · <SourceLink url={item.source_url} />
+                        {CATEGORY_LABEL[item.category]}
+                        {/* A free item has no price to estimate: only a priced one says where its price comes from. */}
+                        {(item.estimated_cost > 0 || item.source_url) && (
+                          <>
+                            {" · "}
+                            <SourceLink url={item.source_url} />
+                          </>
+                        )}
                       </p>
                     </div>
                     <p className="shrink-0 tabular-nums">

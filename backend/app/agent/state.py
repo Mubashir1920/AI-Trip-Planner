@@ -16,16 +16,18 @@ from app.schemas import (
     HotelOption,
     JourneyTime,
     Research,
+    Tickets,
     TripDetails,
     TripOverview,
     TripRequest,
+    WebPrice,
 )
 
 
 class TripState(TypedDict, total=False):
     # -- From the API, every turn --
     messages: Annotated[list[AnyMessage], add_messages]  # the conversation; new ones are appended
-    trip_details: TripDetails  # values the user set in the Trip details panel
+    trip_details: TripDetails  # values the user set in the Trip details panel (ask_questions drops a corrected destination)
     currency: Currency  # the app-wide currency setting
 
     # -- Set by understand_request (trip, day_plans and cost_breakdown are cleared by "New trip") --
@@ -45,6 +47,8 @@ class TripState(TypedDict, total=False):
     flights_searched_for: str
     drive: Drive | None  # the drive there and back in their own car, priced from today's petrol price
     fuel_searched_for: str
+    tickets: Tickets | None  # the bus or train there and back, priced from the fare on the web
+    fare_searched_for: str
 
     # -- Set while planning --
     overview: TripOverview  # the outline: summary, where to stay, a theme per day, tips
@@ -52,5 +56,6 @@ class TripState(TypedDict, total=False):
     picked_flight: FlightOption | None  # shown apart from the budget
     outline_change_request: str  # what the user wants changed in the outline ("" = approved)
     day_plans: list[DayPlan] | None  # each day's activities, meals and transport
+    price_checks: dict[str, WebPrice]  # the web price of each item looked up, by price_key() (no source_url: none found)
     cost_breakdown: BudgetBreakdown | None  # the plan's costs, added up in Python
     rebalance_count: int  # rebalance passes for the current plan; understand_request resets it to 0

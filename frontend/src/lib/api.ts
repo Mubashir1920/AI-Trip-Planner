@@ -1,5 +1,5 @@
 // All calls to the FastAPI backend go through here.
-import type { ChatEvent, ChatRequest, ChatThread, Health } from "@/lib/types";
+import type { ChatEvent, ChatRequest, ChatSummary, ChatThread, Health } from "@/lib/types";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8010";
 
@@ -10,6 +10,24 @@ export async function getHealth(): Promise<Health> {
   const res = await fetch(`${API_URL}/api/health`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Backend responded ${res.status}`);
   return res.json();
+}
+
+/** The saved chats, most recently active first. */
+export async function listChats(): Promise<ChatSummary[]> {
+  const res = await fetch(`${API_URL}/api/chats`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`Backend responded ${res.status}`);
+  return res.json();
+}
+
+/** Deletes a chat for good. Throws ApiError if it couldn't. */
+export async function deleteChat(threadId: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}/api/chat/${encodeURIComponent(threadId)}`, { method: "DELETE" });
+  } catch {
+    throw new ApiError("Couldn't reach the planner. Check that the backend is running.");
+  }
+  if (!res.ok) throw new ApiError(`Couldn't delete the chat (${res.status}). Try again.`);
 }
 
 /** A saved conversation (empty if the thread is new). */

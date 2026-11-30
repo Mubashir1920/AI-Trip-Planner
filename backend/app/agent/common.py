@@ -1,5 +1,6 @@
 """Helpers every node uses: step announcements, model calls, errors users can see, message ids."""
 
+import re
 from uuid import uuid4
 
 from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage
@@ -18,6 +19,16 @@ def new_message_id() -> str:
     return str(uuid4())
 
 
+def quoted_in(quote: str, text: str) -> bool:
+    """Whether a price's quote (the words it comes from) is really in its source's text, give or take case,
+    spacing and punctuation (dashes, a table's "|"): a real link with someone else's price on it is still made up."""
+
+    def plain(words: str) -> str:
+        return " ".join(re.sub(r"\W+", " ", words.lower()).split())
+
+    return len(quote) >= 4 and any(char.isdigit() for char in quote) and f" {plain(quote)} " in f" {plain(text)} "
+
+
 # Steps shown in the activity panel while the graph runs, by node name.
 STEP_LABELS = {
     "understand_request": "Reading your message",
@@ -25,8 +36,10 @@ STEP_LABELS = {
     "find_hotels": "Finding hotels and reading reviews",
     "find_flights": "Finding flights",
     "find_fuel_price": "Checking today's petrol price",
+    "find_fare": "Checking the fare there",
     "outline_trip": "Outlining your trip",
     "plan_days": "Planning each day",
+    "check_prices": "Checking prices on the web",
     "add_up_costs": "Adding up the budget",
     "rebalance_costs": "Balancing the budget",
     "replan_days": "Changing those days",
