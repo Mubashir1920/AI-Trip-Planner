@@ -20,6 +20,7 @@ from app.schemas import (
     FlightOption,
     HotelOption,
     JourneyTime,
+    PlaceOption,
     Research,
     Tickets,
     TripDetails,
@@ -44,6 +45,7 @@ SERDE = JsonPlusSerializer(
         Research,
         HotelOption,
         FlightOption,
+        PlaceOption,
     ]
 )
 

@@ -3,7 +3,8 @@
 understand_request works in four steps:
   1. read_with_model()    the model reads the conversation                  → Intake
   2. check_trip()         Python merges it with Trip details and checks it    → TripRequest, or problems
-  3. build_questions()    one question per problem, plus the model's own questions
+  3. build_questions()    one question per problem, plus the model's own questions (a place the user
+                          described instead of naming gets places to pick from: suggest.py)
   4. classify_change()    for a planned trip: how much of the plan the message changes
 Then it asks (ask_questions pauses the graph for the answers), answers without re-planning, or
 hands the trip to the planning steps."""
@@ -20,6 +21,8 @@ from app.agent.common import announce, ask_llm, new_message_id
 from app.agent.prompts import (
     FALLBACK_QUESTIONS,
     INTAKE_PROMPT,
+    START_CITY_NEEDED,
+    SUGGEST_AFTER_START,
     calendar_text,
     current_trip_messages,
     describe_fixed_details,
@@ -27,6 +30,7 @@ from app.agent.prompts import (
 )
 from app.agent.search import look_up_journey_time
 from app.agent.state import TripState
+from app.agent.suggest import suggestion_text, suggestions_for, trip_days
 from app.schemas import (
     BudgetBreakdown,
     Change,
@@ -34,6 +38,7 @@ from app.schemas import (
     Currency,
     Intake,
     JourneyTime,
+    PlaceOption,
     Question,
     TripDetails,
     TripRequest,
@@ -152,14 +157,15 @@ def check_trip(
     origin, transport = reading.origin.strip()[:100], reading.transport.strip()[:300]
     planned_here = previous_trip is not None and previous_trip.destination.lower() == destination.lower()
 
-    # Anything required still missing: ask for it. Getting there is asked until the user answers it once:
-    # when they skip it in the card (now, or before the plan already made here), the plan leaves the journey out.
+    # Anything required still missing: ask for it. The start city is asked until it's given: it decides the
+    # journey, its cost, and which places can be reached. How they travel is asked once: when they leave it
+    # out, the model assumes the usual way. A plan already made here was made with what it had: not asked again.
     has_value: dict[CheckedField, bool] = {
         "destination": bool(destination),
         "dates": bool(start and end),
         "travelers": travelers >= 1,
         "budget": budget > 0,
-        "getting_there": bool(origin and transport) or "getting_there" in answered_fields or planned_here,
+        "getting_there": planned_here or bool(origin and (transport or "getting_there" in answered_fields)),
     }
     problems: dict[CheckedField, str] = {}
     # A destination the model doesn't know (likely misspelt) is asked about once a trip, with the place it
@@ -171,6 +177,8 @@ def check_trip(
         else:
             problems["place"] = f"I couldn't find a place called {destination}. Could you check the spelling?"
     problems |= {field: "" for field, known in has_value.items() if not known}
+    if "getting_there" in problems and "getting_there" in answered_fields:  # left blank: say why it's asked again
+        problems["getting_there"] = START_CITY_NEEDED
     if problems:
         return None, problems
 
@@ -186,6 +194,7 @@ def check_trip(
                 "currency": currency,
                 "origin": origin,
                 "transport": transport,
+                "transport_assumed": reading.transport_assumed and bool(transport),
                 "journey_hours": journey_time.hours if journey_time else max(reading.journey_hours, 0),
                 "journey_source": journey_time.source_url if journey_time else "",
                 "journey_km": journey_time.km if journey_time else 0,
@@ -251,13 +260,18 @@ def build_questions(
     reading: Intake,
     currency: Currency,
     may_add_own_questions: bool,
+    suggestion: Question | None,
 ) -> list[Question]:
     """A question for each problem, in the model's words when it wrote one (invalid values say why),
-    then the model's own questions when it may still ask them."""
+    then the model's own questions when it may still ask them. When places were looked for a place the user
+    described, the destination question is suggestion: the places found to pick from, or that none were."""
     # One question per problem: the model's wording, or ours; the reason first when there is one.
     model_wording = {question.field: question.text for question in reading.questions if question.text.strip()}
     questions = []
     for field, reason in problems.items():
+        if field == "destination" and suggestion:
+            questions.append(suggestion)
+            continue
         text = model_wording.get(field) or FALLBACK_QUESTIONS[field].format(currency=currency)
         lead = reason if reason.endswith("?") else f"{reason.rstrip('.')}."  # a reason can end in its own question
         questions.append(Question(field=field, text=f"{lead} {text}" if reason else text))
@@ -270,6 +284,34 @@ def build_questions(
     return questions
 
 
+def as_conversation_text(question: Question) -> str:
+    """A question as the conversation records it for the model to read next turn, with the places it offers:
+    the model reads text, not the card, and an answer like "the second one" needs the list."""
+    if not question.options:
+        return question.text
+    return f"{question.text} ({', '.join(option.name for option in question.options)})"
+
+
+def places_left_unpicked(messages: list[AnyMessage]) -> bool:
+    """Whether the card just answered offered places and the user picked none (the destination left blank)."""
+    if len(messages) < 2:
+        return False
+    card, reply = messages[-2], messages[-1]
+    offered = any(
+        question["field"] == "destination" and question.get("options")
+        for question in card.additional_kwargs.get("questions", [])
+    )
+    answers = reply.additional_kwargs.get("answers")
+    return offered and answers is not None and not answers.get("destination", "").strip()
+
+
+def was_suggested(destination: str, state: TripState) -> bool:
+    """Whether the destination is one of the places suggested for what the user described. Places saved before
+    the checkpointer knew PlaceOption load back as dicts, hence model_validate."""
+    suggested = {PlaceOption.model_validate(place).name.strip().lower() for place in state.get("suggested_places", [])}
+    return bool(destination.strip()) and destination.strip().lower() in suggested
+
+
 # -- Step 4: how much of an existing plan to redo --
 
 
@@ -278,6 +320,7 @@ def is_same_trip(a: TripRequest | None, b: TripRequest, ignore: tuple[str, ...] 
     model_readings = {
         "origin",
         "transport",
+        "transport_assumed",
         "journey_hours",
         "journey_source",
         "journey_km",
@@ -337,8 +380,11 @@ def understand_request(state: TripState, config: RunnableConfig) -> TripState:
     asked_fields = fields_asked_since_last_plan(trip_messages)
     answered_fields = fields_answered_since_last_plan(trip_messages)
 
-    # 1. The model reads the conversation.
+    # 1. The model reads the conversation. A place picked from the suggestions came from the search, so it
+    # stands even when the model doesn't know it (no "Did you mean...?" about the agent's own suggestion).
     reading = read_with_model(state, trip_details, currency, today)
+    if was_suggested(reading.destination, state):
+        reading = reading.model_copy(update={"destination_unrecognised": False})
 
     # The real travel time from the web, for the journey check (kept in state for later turns).
     destination = trip_details.destination.strip() or reading.destination.strip()
@@ -360,14 +406,32 @@ def understand_request(state: TripState, config: RunnableConfig) -> TripState:
     may_add_own_questions = reading.action == "plan" and not any(
         field.startswith(EXTRA_QUESTION_PREFIX) for field in asked_fields
     )
-    questions = build_questions(problems, reading, currency, may_add_own_questions)
+    # A place the user described instead of naming one: places that fit, to pick from. Not when the Trip
+    # details panel names the destination: that one is used. Until the start city is given, the places wait
+    # for it: for a short trip, how far a place is decides most (and "north" alone found north India for a
+    # traveler in Lahore).
+    suggestion, suggestion_update = None, {}
+    if "destination" in problems and reading.destination_wish.strip() and not trip_details.destination.strip():
+        if not reading.origin.strip() and "getting_there" in problems:
+            problems = {field: reason for field, reason in problems.items() if field != "destination"}
+            problems["getting_there"] = SUGGEST_AFTER_START
+        else:
+            left_unpicked = places_left_unpicked(trip_messages)
+            places, suggestion_update = suggestions_for(reading, currency, state, parse_date(reading.start_date), left_unpicked)
+            text = suggestion_text(len(places), reading.origin.strip(), trip_days(reading))
+            suggestion = Question(field="destination", text=text, options=places)
+    # A budget the user wasn't sure of becomes an estimate of the minimum only once there's a place (the model
+    # reads 0 until then): it isn't asked again beside the question about where to go.
+    if "destination" in problems and "budget" in problems and "budget" in asked_fields:
+        problems = {field: reason for field, reason in problems.items() if field != "budget"}
+    questions = build_questions(problems, reading, currency, may_add_own_questions, suggestion)
     if questions:
         message = AIMessage(
-            " ".join(question.text for question in questions),
+            " ".join(as_conversation_text(question) for question in questions),
             id=new_message_id(),
             additional_kwargs={"questions": [question.model_dump() for question in questions]},
         )
-        return {"messages": [message], **journey_update}
+        return {"messages": [message], **journey_update, **suggestion_update}
 
     # Nothing to re-plan (a thank-you, a question about the plan): just answer.
     if (

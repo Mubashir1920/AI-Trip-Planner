@@ -32,11 +32,13 @@ def quoted_in(quote: str, text: str) -> bool:
 # Steps shown in the activity panel while the graph runs, by node name.
 STEP_LABELS = {
     "understand_request": "Reading your message",
+    "suggest_places": "Finding places that fit",
     "research_trip": "Looking up places and prices",
     "find_hotels": "Finding hotels and reading reviews",
     "find_flights": "Finding flights",
     "find_fuel_price": "Checking today's petrol price",
     "find_fare": "Checking the fare there",
+    "other_hotels": "Finding other hotels",
     "outline_trip": "Outlining your trip",
     "plan_days": "Planning each day",
     "check_prices": "Checking prices on the web",

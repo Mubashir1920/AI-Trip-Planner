@@ -1,8 +1,8 @@
 """What the web says about a trip: the travel time and road distance (for understand_request),
-research with links (Tavily), live hotel and flight offers (SerpApi) with what travelers say about the
-hotels (Tavily), today's petrol price for a drive in their own car (Tavily), and the fare for a bus or
+research with links (Tavily), live hotel and flight offers (SerpApi; the model picks which hotels to offer)
+with what travelers say about the hotels (Tavily), today's petrol price for a drive in their own car (Tavily), and the fare for a bus or
 train there (Tavily). research_trip, find_hotels, find_flights, find_fuel_price and find_fare run at the
-same time.
+same time. offer_other_hotels finds the other, cheaper or better hotels a change to the outline asks for.
 
 Each is optional: without its key, or when a search fails, that part is left out and the plan uses
 the models' estimates. The same trip isn't searched twice (the *_searched_for keys)."""
@@ -20,6 +20,7 @@ from app.agent.prompts import (
     FARE_PROMPT,
     FUEL_PRICE_PROMPT,
     JOURNEY_PROMPT,
+    PICK_HOTELS_PROMPT,
     RESEARCH_PROMPT,
     REVIEWS_PROMPT,
     describe_search_results,
@@ -27,7 +28,19 @@ from app.agent.prompts import (
 )
 from app.agent.state import TripState
 from app.budget import price_drive, price_tickets
-from app.schemas import Airports, Fare, FuelPrice, HotelOption, HotelReviews, JourneyTime, Research, TripRequest
+from app.schemas import (
+    Airports,
+    Fare,
+    FuelPrice,
+    HotelOption,
+    HotelPicks,
+    HotelReviews,
+    HotelSort,
+    HotelWish,
+    JourneyTime,
+    Research,
+    TripRequest,
+)
 from app.tools import serpapi, tavily
 
 logger = logging.getLogger(__name__)
@@ -66,43 +79,56 @@ def public_transport(trip: TripRequest) -> Literal["bus", "train"] | None:
 # ---- Travel time: understand_request asks about a journey that leaves no time there ----
 
 
-def look_up_journey_time(origin: str, destination: str, transport: str, state: TripState) -> TripState:
-    """The real travel time for a route like "lahore to skardu by road", and by road its distance for
-    pricing the drive, looked up once per route, as a state update. {} without Tavily, before the route
-    is known, or when the lookup fails or names no source: then the model's own estimate is used."""
-    if not (origin and destination and tavily.configured()):
-        return {}
+def journey_route(origin: str, destination: str, transport: str) -> str:
+    """The route as it's looked up and remembered, e.g. "lahore to skardu by road"."""
+    return f"{origin} to {destination} {travel_mode(transport)}".lower()
 
-    # The same route as before: keep the time already found.
-    mode = travel_mode(transport)
-    route = f"{origin} to {destination} {mode}".lower()
-    if state.get("journey_route") == route:
-        return {"journey_route": route, "journey_time": state["journey_time"]}
+
+def find_journey_time(origin: str, destination: str, transport: str) -> JourneyTime | None:
+    """The real travel time from origin to destination, and by road its distance for pricing the drive, from
+    the web. None without Tavily, or when the lookup fails or names no source (the model's estimate is used)."""
+    if not (origin and destination and tavily.configured()):
+        return None
 
     # Search the web, and let the model read the hours out of the results.
+    mode = travel_mode(transport)
     how_long = {"by air": "flight time", "by train": "train journey time"}.get(mode, "distance km driving time")
     try:
         search_results = tavily.search(f"{origin} to {destination} {mode} {how_long} hours")
         journey_time = ask_llm(
             JourneyTime,
-            JOURNEY_PROMPT.format(route=route),
+            JOURNEY_PROMPT.format(route=journey_route(origin, destination, transport)),
             describe_search_results(search_results),
             "The travel time lookup failed.",
             primary="groq",
         )
     except Exception:
-        return {}
+        return None
 
     # Use it only when it's sensible and its source is one of the results (not made up). The same goes
     # for the distance, which only a trip by road needs.
     result_urls = {result.url for result in search_results}
     is_sensible = 0 < journey_time.hours <= MAX_JOURNEY_HOURS
     if not is_sensible or journey_time.source_url not in result_urls:
-        return {}
+        return None
     km_is_sensible = 0 < journey_time.km <= MAX_JOURNEY_KM and journey_time.km_source_url in result_urls
     if mode != "by road" or not km_is_sensible:
         journey_time = journey_time.model_copy(update={"km": 0, "km_source_url": ""})
-    return {"journey_route": route, "journey_time": journey_time}
+    return journey_time
+
+
+def look_up_journey_time(origin: str, destination: str, transport: str, state: TripState) -> TripState:
+    """The trip's travel time (find_journey_time), looked up once per route, as a state update. {} without
+    Tavily, before the route is known, or when the lookup fails: then the model's own estimate is used."""
+    if not (origin and destination and tavily.configured()):
+        return {}
+
+    # The same route as before: keep the time already found.
+    route = journey_route(origin, destination, transport)
+    if state.get("journey_route") == route:
+        return {"journey_route": route, "journey_time": state["journey_time"]}
+    journey_time = find_journey_time(origin, destination, transport)
+    return {"journey_route": route, "journey_time": journey_time} if journey_time else {}
 
 
 # ---- Research: places, prices and conditions, with links ----
@@ -165,15 +191,63 @@ def research_trip(state: TripState) -> TripState:
 # ---- Live offers: hotels and flights to pick from in the outline ----
 
 
-def pick_best_hotels(hotels: list[HotelOption], max_per_night: float) -> list[HotelOption]:
-    """The best-rated hotels that fit the budget, then the cheapest of the rest."""
-    within_budget = sorted(
-        (hotel for hotel in hotels if hotel.nightly_cost <= max_per_night),
-        key=lambda hotel: (hotel.reviews >= MIN_REVIEWS, hotel.rating, hotel.reviews),
-        reverse=True,
-    )
+def hotel_quality(hotel: HotelOption) -> tuple[bool, float, int]:
+    """Sorts hotels best first (with reverse=True): enough reviews to trust the rating, then the rating."""
+    return hotel.reviews >= MIN_REVIEWS, hotel.rating, hotel.reviews
+
+
+def rank_hotels(hotels: list[HotelOption], max_per_night: float) -> list[HotelOption]:
+    """Every hotel, the best fits first: the best-rated that fit the budget, then the rest from the cheapest.
+    Only for when the model can't pick (choose_hotels)."""
+    within_budget = sorted((hotel for hotel in hotels if hotel.nightly_cost <= max_per_night), key=hotel_quality, reverse=True)
     over_budget = sorted((hotel for hotel in hotels if hotel.nightly_cost > max_per_night), key=lambda hotel: hotel.nightly_cost)
-    return (within_budget + over_budget)[:OFFERS_SHOWN]
+    return within_budget + over_budget
+
+
+def describe_hotels(hotels: list[HotelOption], currency: str) -> str:
+    """The hotels as a numbered list for the model: price, rating, location and what's near."""
+    lines = []
+    for number, hotel in enumerate(hotels, start=1):
+        rooms = f"{hotel.rooms} room{'s' if hotel.rooms > 1 else ''}"
+        rated = f"rated {hotel.rating:.1f} from {hotel.reviews:,} reviews" if hotel.rating else "no rating yet"
+        location = f", {hotel.location_rating:.1f} for its location" if hotel.location_rating else ""
+        near = f"; near {', '.join(hotel.nearby)}" if hotel.nearby else ""
+        lines.append(f"{number}. {hotel.name}: {hotel.nightly_cost:,.0f} {currency} a night for {rooms}; {rated}{location}{near}")
+    return "\n".join(lines)
+
+
+def stay_per_night(state: TripState) -> float:
+    """About what the stay may cost a night: a third of what the plan may cost. A budget the model guessed sets
+    no limit (None), but as the minimum the trip needs it still shows what a realistic stay costs."""
+    trip = state["trip"]
+    _, max_spend = state["spending_range"]
+    return (trip.budget if max_spend is None else max_spend) * MAX_STAY_SHARE / trip.nights
+
+
+def choose_hotels(state: TripState, hotels: list[HotelOption], asked: str = "") -> list[HotelOption]:
+    """The hotels to offer, best first: the model weighs each one's price against its rating, reviews and
+    location, for what the trip can spend and what the traveler wants (asked: what they asked for in the
+    outline). Ranked in Python when the model can't pick."""
+    if len(hotels) <= 1:
+        return hotels
+    trip, per_night = state["trip"], stay_per_night(state)
+    request = f"{describe_trip(trip)}\nThe stay can take about {per_night:,.0f} {trip.currency} a night."
+    if trip.spend_less:
+        request += "\nThey want to spend as little as possible."
+    elif trip.budget_is_estimate:
+        request += "\nThey gave no budget, so the plan is for the minimum the trip needs: they want to spend as little as possible."
+    if asked:
+        request += f"\n{asked}"
+    request += f"\n\nHotels:\n{describe_hotels(hotels, trip.currency)}"
+
+    try:
+        # Gemini, like the reviews: Groq's tokens a minute go to reading the request (see with_reviews).
+        picks = ask_llm(HotelPicks, PICK_HOTELS_PROMPT.format(count=OFFERS_SHOWN), request, "The hotel pick failed.", primary="gemini")
+    except PlannerError:
+        logger.warning("The model couldn't pick the hotels; ranking them instead", exc_info=True)
+        return rank_hotels(hotels, per_night)[:OFFERS_SHOWN]
+    numbers = list(dict.fromkeys(number for number in picks.hotels if 1 <= number <= len(hotels)))[:OFFERS_SHOWN]
+    return [hotels[number - 1] for number in numbers] or rank_hotels(hotels, per_night)[:OFFERS_SHOWN]
 
 
 def with_reviews(hotels: list[HotelOption], destination: str) -> list[HotelOption]:
@@ -214,35 +288,101 @@ def with_reviews(hotels: list[HotelOption], destination: str) -> list[HotelOptio
 
 
 def find_hotels(state: TripState) -> TripState:
-    """Live offers for the dates and group from hotels rated 4.0 or more (Google Hotels), the best
-    fits for the budget first, with what travelers say about them."""
+    """Live offers for the dates and group (Google Hotels), of every rating: the model picks the best few for
+    the trip, with what travelers say about them."""
     trip = state["trip"]
+    # The cheapest first when the traveler wants to spend little, else Google's order.
+    sort: HotelSort = "cheapest" if trip.spend_less or trip.budget_is_estimate else "relevance"
 
     # Searched already for this trip: keep the offers.
-    trip_key = f"{trip.destination}|{trip.start_date}|{trip.end_date}|{trip.travelers}|{trip.budget:g}|{trip.currency}".lower()
+    trip_key = f"{trip.destination}|{trip.start_date}|{trip.end_date}|{trip.travelers}|{trip.budget:g}|{trip.currency}|{sort}".lower()
     if state.get("hotels_searched_for") == trip_key:
         return {}
-    no_offers = {"hotel_options": [], "hotels_searched_for": ""}
+    no_offers = {"hotel_options": [], "hotels_found": [], "hotels_shown": [], "hotel_searches": [], "hotels_searched_for": ""}
     if not (trip.nights and serpapi.configured()):
         return no_offers  # a day trip needs no hotel
 
-    # One search for the destination, dates and group, among hotels rated 4.0 or more.
+    # One search for the destination, dates and group.
     announce("find_hotels")
     try:
-        hotels_found = serpapi.hotels(trip.destination, trip.start_date, trip.end_date, trip.travelers, trip.currency)
+        found = serpapi.hotels(trip.destination, trip.start_date, trip.end_date, trip.travelers, trip.currency, sort=sort)
     except Exception:
         logger.warning("Hotel search failed", exc_info=True)
         return no_offers
 
-    # Keep the best few for the budget: the stay may take about a third of what the plan may cost.
-    # A budget the model guessed sets no limit (None), but as the minimum the trip needs it still
-    # shows what a realistic stay costs, so the offers are measured against it.
-    _, max_spend = state["spending_range"]
-    spend_guide = trip.budget if max_spend is None else max_spend
-    best = pick_best_hotels(hotels_found, spend_guide * MAX_STAY_SHARE / trip.nights)
+    # The model picks the few to offer, with what travelers say about each, to help the user pick. All the
+    # hotels found are kept, for "other hotels".
+    offers = with_reviews(choose_hotels(state, found), trip.destination)
+    return {
+        "hotel_options": offers,
+        "hotels_found": found,
+        "hotels_shown": [hotel.name for hotel in offers],
+        "hotel_searches": [sort],
+        "hotels_searched_for": trip_key,
+    }
 
-    # Add what travelers say about each, to help the user pick.
-    return {"hotel_options": with_reviews(best, trip.destination), "hotels_searched_for": trip_key}
+
+# What the outline says when no hotel found is what the user asked for.
+NO_HOTELS_NOTE: dict[HotelWish, str] = {
+    "other": "I couldn't find other hotels with rooms for your dates, so these are the same ones.",
+    "cheaper": "I couldn't find a hotel cheaper than {pick} for your dates.",
+    "better": "{pick} is the best-rated hotel I found for your dates.",
+}
+
+# The searches that may find the hotels asked for when those found have none, in the order to try them.
+# Google's best-rated order returns only a few hotels (4 for Nathia Gali), so better ones may come from its own order.
+SEARCHES_FOR_WISH: dict[HotelWish, tuple[HotelSort, ...]] = {
+    "other": ("relevance", "cheapest", "best_rated"),
+    "cheaper": ("cheapest",),
+    "better": ("best_rated", "relevance"),
+}
+
+
+def hotels_for_wish(
+    hotels: list[HotelOption], wish: HotelWish, pick: HotelOption | None, shown: set[str]
+) -> list[HotelOption]:
+    """The hotels that are what the user asked for: ones not offered yet, or ones cheaper than the pick, or
+    rated higher than it."""
+    if wish == "other":
+        return [hotel for hotel in hotels if hotel.name not in shown]
+    if wish == "cheaper":
+        return [hotel for hotel in hotels if pick is None or hotel.nightly_cost < pick.nightly_cost]
+    return [hotel for hotel in hotels if pick is None or hotel.rating > pick.rating]
+
+
+def offer_other_hotels(state: TripState, wish: HotelWish) -> tuple[TripState, str]:
+    """The hotels to offer instead, when the user asks for other, cheaper or better ones in the outline: the
+    state update, and a note for the outline when none were found.
+
+    They come from the hotels found, and the model picks which to offer. When none will do, one more search
+    looks for them (one more SerpApi search) in an order not searched yet: cheapest first for cheaper ones, best
+    rated first for better ones (then Google's order), any for other ones. Each order is searched once a trip."""
+    announce("other_hotels")
+    trip, pick = state["trip"], state.get("picked_hotel")
+    # Trips outlined before every hotel found was kept have only the offers, from a search in Google's order.
+    found = state.get("hotels_found") or state.get("hotel_options", [])
+    shown_names = state.get("hotels_shown") or [hotel.name for hotel in state.get("hotel_options", [])]
+    searched = state.get("hotel_searches") or ["relevance"]
+    update: TripState = {}
+
+    matches = hotels_for_wish(found, wish, pick, set(shown_names))
+    next_sort = next((sort for sort in SEARCHES_FOR_WISH[wish] if sort not in searched), None)
+    if not matches and next_sort and serpapi.configured():
+        try:
+            more = serpapi.hotels(trip.destination, trip.start_date, trip.end_date, trip.travelers, trip.currency, sort=next_sort)
+        except Exception:
+            logger.warning("Hotel search for %s hotels failed", wish, exc_info=True)
+        else:
+            known = {hotel.name for hotel in found}
+            found = found + [hotel for hotel in more if hotel.name not in known]
+            update = {"hotels_found": found, "hotel_searches": [*searched, next_sort]}
+            matches = hotels_for_wish(found, wish, pick, set(shown_names))
+
+    if not matches:
+        return update, NO_HOTELS_NOTE[wish].format(pick=pick.name if pick else "This one")
+    asked = f'In the outline they asked for {wish} hotels: "{state.get("outline_change_request", "")}"'
+    offers = with_reviews(choose_hotels(state, matches, asked), trip.destination)
+    return update | {"hotel_options": offers, "hotels_shown": shown_names + [hotel.name for hotel in offers]}, ""
 
 
 def find_flights(state: TripState) -> TripState:

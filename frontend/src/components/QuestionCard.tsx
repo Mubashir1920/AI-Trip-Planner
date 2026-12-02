@@ -3,12 +3,14 @@
 import { useId, useState } from "react";
 import { motion } from "motion/react";
 import Folded from "@/components/Folded";
-import type { Answers, Question } from "@/lib/types";
+import SourceLink from "@/components/SourceLink";
+import type { Answers, PlaceOption, Question } from "@/lib/types";
 
 /**
  * The agent's questions (human in the loop): what it must know to plan, plus any of its own (how
- * they travel, who's going), in its own words; the user types each answer. Leaving one blank is
- * fine; for the budget, the agent then plans for the minimum.
+ * they travel, who's going), in its own words; the user types each answer, or picks one of the
+ * places suggested for a place they described. Leaving one blank is fine; for the budget, the
+ * agent then plans for the minimum.
  * With `onSubmit` the card takes answers; without it, it folds to one line that opens to show the
  * answers given (or none).
  */
@@ -57,19 +59,35 @@ export default function QuestionCard({
         <ol className="mt-4 flex flex-col gap-5">
           {questions.map((q, i) => (
             <li key={q.field} className="flex flex-col gap-2">
-              <label htmlFor={`${id}-${q.field}`} className="font-medium text-pretty">
-                {q.text}
-              </label>
-              <input
-                id={`${id}-${q.field}`}
-                type="text"
-                autoFocus={i === 0}
-                autoComplete="off"
-                value={values[q.field] ?? ""}
-                onChange={(e) => setValues((v) => ({ ...v, [q.field]: e.target.value }))}
-                placeholder="Type your answer"
-                className="rounded-xl border border-line bg-surface px-3.5 py-2.5 text-ink outline-none transition placeholder:text-muted/70 focus:border-accent focus:ring-4 focus:ring-accent/20"
-              />
+              {q.options.length > 0 ? (
+                <>
+                  <p id={`${id}-${q.field}`} className="font-medium text-pretty">
+                    {q.text}
+                  </p>
+                  <PlaceChoices
+                    name={`${id}-${q.field}-place`}
+                    labelledBy={`${id}-${q.field}`}
+                    options={q.options}
+                    onAnswer={(answer) => setValues((v) => ({ ...v, [q.field]: answer }))}
+                  />
+                </>
+              ) : (
+                <>
+                  <label htmlFor={`${id}-${q.field}`} className="font-medium text-pretty">
+                    {q.text}
+                  </label>
+                  <input
+                    id={`${id}-${q.field}`}
+                    type="text"
+                    autoFocus={i === 0}
+                    autoComplete="off"
+                    value={values[q.field] ?? ""}
+                    onChange={(e) => setValues((v) => ({ ...v, [q.field]: e.target.value }))}
+                    placeholder="Type your answer"
+                    className={TEXT_INPUT}
+                  />
+                </>
+              )}
             </li>
           ))}
         </ol>
@@ -82,5 +100,94 @@ export default function QuestionCard({
         </motion.button>
       </form>
     </section>
+  );
+}
+
+const TEXT_INPUT =
+  "rounded-xl border border-line bg-surface px-3.5 py-2.5 text-ink outline-none transition placeholder:text-muted/70 focus:border-accent focus:ring-4 focus:ring-accent/20";
+
+/**
+ * Places suggested for a place the user described: pick one, or "Somewhere else" to type your own.
+ * Nothing is picked at first (a blank answer is fine). The answer is the picked place's name, or the
+ * typed text. Looks like the offers in the outline card.
+ */
+function PlaceChoices({
+  name,
+  labelledBy,
+  options,
+  onAnswer,
+}: {
+  name: string;
+  labelledBy: string;
+  options: PlaceOption[];
+  onAnswer: (answer: string) => void;
+}) {
+  const [picked, setPicked] = useState<number | null>(null);
+  const [ownPlace, setOwnPlace] = useState("");
+  const somewhereElse = options.length; // the last row, after the places
+
+  function pick(i: number) {
+    setPicked(i);
+    onAnswer(i === somewhereElse ? ownPlace : options[i].name);
+  }
+
+  const row = (i: number) =>
+    `flex cursor-pointer gap-3 rounded-xl border px-3.5 py-3 transition-colors ${
+      i === picked ? "border-accent bg-accent-soft" : "border-line hover:border-accent/50"
+    }`;
+
+  return (
+    <div role="radiogroup" aria-labelledby={labelledBy} className="flex flex-col gap-2">
+      {options.map((option, i) => (
+        <label key={option.name} className={row(i)}>
+          <input
+            type="radio"
+            name={name}
+            checked={i === picked}
+            onChange={() => pick(i)}
+            className="mt-1 shrink-0 accent-accent"
+          />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">{option.name}</p>
+            <p className="mt-0.5 text-sm text-pretty text-muted">
+              {option.reason}
+              {option.source_url && (
+                <>
+                  {" · "}
+                  <SourceLink url={option.source_url} />
+                </>
+              )}
+            </p>
+          </div>
+        </label>
+      ))}
+      <label className={row(somewhereElse)}>
+        <input
+          type="radio"
+          name={name}
+          checked={picked === somewhereElse}
+          onChange={() => pick(somewhereElse)}
+          className="mt-1 shrink-0 accent-accent"
+        />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium">Somewhere else</p>
+          {picked === somewhereElse && (
+            <input
+              type="text"
+              autoFocus
+              autoComplete="off"
+              aria-label="Your own place"
+              value={ownPlace}
+              onChange={(e) => {
+                setOwnPlace(e.target.value);
+                onAnswer(e.target.value);
+              }}
+              placeholder="Type a place, or what you'd like"
+              className={`mt-2 w-full ${TEXT_INPUT}`}
+            />
+          )}
+        </div>
+      </label>
+    </div>
   );
 }

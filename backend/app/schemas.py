@@ -9,8 +9,9 @@ MAX_TRIP_DAYS = 30
 
 Currency = Literal["USD", "EUR", "GBP", "PKR", "AED", "SAR", "INR", "TRY", "JPY"]
 
-# What the agent must know before it can plan; it asks about each one that's unknown. Getting there
-# (where they start, how they travel) is asked once a trip: a skipped answer plans without the journey.
+# What the agent must know before it can plan; it asks about each one that's unknown. Getting there: the
+# start city is asked until it's given; how they travel is asked once, and when it's left out the model
+# assumes the usual way (transport_assumed).
 RequiredField = Literal["destination", "dates", "travelers", "budget", "getting_there"]
 # What Python checks before planning, and asks about when the check fails: the required values,
 # a journey that leaves time at the destination, and a destination that's a place the model knows.
@@ -32,6 +33,7 @@ class TripRequest(BaseModel):
     currency: Currency = "USD"
     origin: str = Field(default="", max_length=100)  # where the group starts from; "" when unknown
     transport: str = Field(default="", max_length=300)  # how the group gets there and around, from where
+    transport_assumed: bool = False  # True when transport is the usual way: the user didn't say how they travel
     journey_hours: float = 0  # one way, door to door; 0 when unknown
     journey_source: str = ""  # the web page journey_hours comes from; "" when it's the model's estimate
     journey_km: float = 0  # by road, one way; 0 when unknown or not by road
@@ -112,13 +114,24 @@ class Intake(BaseModel):
         description='When destination_unrecognised: the real place you think the user meant, e.g. "Murree" for "Muree". '
         '"" otherwise'
     )
+    destination_wish: str = Field(
+        description="What the user wants when they describe a place instead of naming one, with any places they ruled "
+        'out, e.g. "quiet, cheap hill station near Murree; not Murree or Nathia Gali". "" when they name or pick a place'
+    )
     start_date: str = Field(description='First day, YYYY-MM-DD. "" if not known yet')
     end_date: str = Field(description='Last day, YYYY-MM-DD. "" if not known yet')
-    travelers: int = Field(description="Total people traveling, including the user. 0 if not known yet")
+    travelers: int = Field(
+        description='Total people traveling, including the user. 1 when the user speaks only of themselves ("a trip '
+        'for me", "I\'m going") and mentions no one else. 0 if not known yet'
+    )
     origin: str = Field(description='The city or town they start from, e.g. "Lahore". "" if not known yet')
     transport: str = Field(
         description='How the group gets there and gets around, and from where, e.g. "driving from Lahore '
         'in their own car" or "flying from Karachi". "" if not known yet'
+    )
+    transport_assumed: bool = Field(
+        description="True when transport is the usual way you picked, because the user answered the question about "
+        "getting there with where they start but not how they travel"
     )
     journey_hours: float = Field(
         description="Hours from where they start to the destination, one way, door to door. 0 if not known yet"
@@ -263,6 +276,25 @@ class Accommodation(BaseModel):
 class DayTheme(BaseModel):
     day: int = Field(ge=1, description="Day number, starting at 1")
     title: str = Field(description="Theme of the day, e.g. 'Old City and bazaars'")
+
+
+HotelWish = Literal["other", "cheaper", "better"]  # hotels the user asks for instead of those offered
+HotelSort = Literal["relevance", "cheapest", "best_rated"]  # the order a hotel search asks Google for
+
+
+class HotelPicks(BaseModel):
+    """Output of the hotel pick: which of the hotels found to offer."""
+
+    hotels: list[int] = Field(description="The numbers of the hotels to offer, from the list, the best for this trip first")
+
+
+class StayWish(BaseModel):
+    """Output of the stay check on a change asked in the outline: does it ask for other hotels?"""
+
+    stay: Literal["keep", "other", "cheaper", "better"] = Field(
+        description='"other" for other or different hotels, "cheaper" for cheaper ones, "better" for nicer or '
+        'better-rated ones; "keep" when the change isn\'t about the hotel'
+    )
 
 
 class TripOverview(BaseModel):
@@ -413,11 +445,38 @@ class TripPlan(BaseModel):
     tickets: Tickets | None = None  # the bus or train there and back when it's worked out from the fare on the web
 
 
+class PlaceOption(BaseModel):
+    """A place suggested for what the user described, to pick in the question card."""
+
+    name: str = Field(description='The place, as it\'s commonly spelled, e.g. "Ayubia"')
+    reason: str = Field(description="One short line on why it fits this trip")
+    source_url: str = Field(default="", description='The URL of the search result it comes from; "" if none')
+
+
+class PlaceSuggestions(BaseModel):
+    """Output of the suggestion step: places that fit what the user described."""
+
+    places: list[PlaceOption]
+
+
+class SeasonCheck(BaseModel):
+    """Output of the season check for a suggested place, from web search results."""
+
+    closed: bool = Field(
+        description="True only when the results say that at that time of year the way there is usually cut off, or "
+        "most of the place is shut for the season"
+    )
+    reason: str = Field(description='Why, in a few words, e.g. "road from Naran closed by snow". "" when not closed')
+    source_url: str = Field(description='The URL of the result that says it\'s closed. "" when not closed')
+
+
 class Question(BaseModel):
-    """A question in the chat. field is a CheckedField, or extra-1, extra-2… for the agent's own questions."""
+    """A question in the chat. field is a CheckedField, or extra-1, extra-2… for the agent's own questions.
+    options: places to pick from, when the user described a place instead of naming one."""
 
     field: str
     text: str
+    options: list[PlaceOption] = []
 
 
 class TripOutline(BaseModel):
@@ -429,6 +488,7 @@ class TripOutline(BaseModel):
     flights: list[FlightOption] = []
     hotel: int = 0  # the hotel picked so far (the outline's stay), by its place in hotels
     flight: int = 0
+    hotels_note: str = ""  # why the hotels didn't change as the user asked, e.g. none cheaper were found
 
 
 class ChatMessage(BaseModel):

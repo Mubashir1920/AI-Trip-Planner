@@ -16,6 +16,7 @@ export type TripRequest = {
   currency: Currency;
   origin: string; // where the group starts from; "" when unknown
   transport: string; // how the group gets there and around, from where
+  transport_assumed: boolean; // true when transport is the usual way: the user didn't say how they travel
   journey_hours: number; // one way, door to door; 0 when unknown
   journey_source: string; // the web page journey_hours comes from; "" when it's an AI estimate
   journey_km: number; // by road, one way; 0 when unknown or not by road
@@ -91,6 +92,7 @@ export type TripOutline = {
   flights: FlightOption[]; // live offers when the group flies
   hotel: number; // the hotel picked so far, by its place in hotels
   flight: number;
+  hotels_note: string; // why the hotels didn't change as the user asked, e.g. none cheaper were found
 };
 
 export type Itinerary = {
@@ -153,7 +155,11 @@ export type TripPlan = {
  * "dates", "travelers", "budget", "getting_there", "journey", "place": a destination it doesn't know),
  * or "extra-1", "extra-2"… for the agent's own questions.
  */
-export type Question = { field: string; text: string };
+/** A place suggested for what the user described; source_url is "" when it's from the AI's own knowledge. */
+export type PlaceOption = { name: string; reason: string; source_url: string };
+
+/** options: places to pick from, when the user described a place instead of naming one ([] otherwise). */
+export type Question = { field: string; text: string; options: PlaceOption[] };
 
 /** Answers by Question.field. */
 export type Answers = Partial<Record<string, string>>;

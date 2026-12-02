@@ -12,14 +12,26 @@ from app.agent.prompts import (
     DAYS_SPEND_MINIMUM,
     OVERVIEW_PROMPT,
     REDO_DAYS_PROMPT,
+    STAY_WISH_PROMPT,
     describe_drive,
     describe_flight,
     describe_research,
     describe_tickets,
     describe_trip,
 )
+from app.agent.search import offer_other_hotels
 from app.agent.state import TripState
-from app.schemas import Accommodation, DayPlan, DayPlans, FlightOption, HotelOption, PlanItem, TripOutline, TripOverview
+from app.schemas import (
+    Accommodation,
+    DayPlan,
+    DayPlans,
+    FlightOption,
+    HotelOption,
+    PlanItem,
+    StayWish,
+    TripOutline,
+    TripOverview,
+)
 
 # If the stay takes (nearly) all of the budget, the days still get this share to plan with;
 # add_up_costs then reports the plan as over budget.
@@ -74,12 +86,24 @@ def stay_from_hotel(hotel: HotelOption) -> Accommodation:
     )
 
 
+def read_stay_wish(change_request: str) -> StayWish:
+    return ask_llm(StayWish, STAY_WISH_PROMPT, change_request, "The planner couldn't read your change right now. Try again.", primary="groq")
+
+
 def outline_trip(state: TripState) -> TripState:
+    # A change asking for other, cheaper or better hotels offers them first (or says why it can't).
+    hotels_update, hotels_note = {}, ""
+    if state.get("outline_change_request") and state.get("hotel_options"):
+        wish = read_stay_wish(state["outline_change_request"]).stay
+        if wish != "keep":
+            hotels_update, hotels_note = offer_other_hotels(state, wish)
+
     announce("outline_trip")
     trip = state["trip"]
 
     # The hotel and flight to show as picked: the user's earlier pick while still offered, else the best fit.
-    hotel_options, flight_options = state.get("hotel_options", []), state.get("flight_options", [])
+    hotel_options = hotels_update.get("hotel_options", state.get("hotel_options", []))
+    flight_options = state.get("flight_options", [])
     picked_hotel = previous_pick_or_first(hotel_options, state.get("picked_hotel"))
     picked_flight = previous_pick_or_first(flight_options, state.get("picked_flight"))
 
@@ -89,7 +113,10 @@ def outline_trip(state: TripState) -> TripState:
     request += describe_flight(picked_flight) + describe_drive(state.get("drive"), trip.currency)
     request += describe_tickets(state.get("tickets"), trip.currency)
     if picked_hotel:
-        request += f"\n\nWhere they stay, picked from live prices: {picked_hotel.name}, {picked_hotel.nightly_cost:g} {trip.currency} a night."
+        request += (
+            f"\n\nWhere they stay, picked from live prices: {picked_hotel.name}, {picked_hotel.nightly_cost:g} "
+            f"{trip.currency} a night. Describe this stay, never another kind of place."
+        )
     if state.get("outline_change_request"):
         request += (
             f"\n\nThe traveler saw this outline:\n{state['overview'].model_dump_json()}\n"
@@ -117,13 +144,20 @@ def outline_trip(state: TripState) -> TripState:
         flights=flight_options,
         hotel=hotel_options.index(picked_hotel) if picked_hotel else 0,
         flight=flight_options.index(picked_flight) if picked_flight else 0,
+        hotels_note=hotels_note,
     )
     message = AIMessage(
         f"Here's the outline for your {trip.days}-day trip to {trip.destination}. Plan the days, or tell me what to change.",
         id=new_message_id(),
         additional_kwargs={"outline": outline.model_dump(mode="json")},
     )
-    return {"overview": overview, "messages": [message], "picked_hotel": picked_hotel, "picked_flight": picked_flight}
+    return {
+        **hotels_update,
+        "overview": overview,
+        "messages": [message],
+        "picked_hotel": picked_hotel,
+        "picked_flight": picked_flight,
+    }
 
 
 def review_outline(state: TripState) -> TripState:

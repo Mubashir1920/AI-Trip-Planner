@@ -10,11 +10,12 @@ from math import ceil, inf
 import httpx
 
 from app.config import get_settings
-from app.schemas import FlightOption, HotelOption
+from app.schemas import FlightOption, HotelOption, HotelSort
 
 URL = "https://serpapi.com/search.json"
 TIMEOUT_SECONDS = 30  # Google Flights searches take ~5-10 s
-GOOD_RATING = 8  # Google Hotels' filter for hotels rated 4.0 or more
+# Google Hotels' sort orders, by HotelSort; "relevance" is Google's own order (no sort_by).
+SORT_BY = {"cheapest": 3, "best_rated": 8}
 NEARBY_SHOWN = 2  # places near a hotel, in Google's order
 
 
@@ -32,9 +33,12 @@ def search(params: dict) -> dict:
     return results
 
 
-def hotels(destination: str, check_in: date, check_out: date, travelers: int, currency: str) -> list[HotelOption]:
-    """Hotels rated 4.0 or more with a live price, for the group in rooms of two. Google prices a
-    room for the guests searched, so the search is for one room and the price is multiplied by the rooms."""
+def hotels(
+    destination: str, check_in: date, check_out: date, travelers: int, currency: str, sort: HotelSort = "relevance"
+) -> list[HotelOption]:
+    """Hotels of every rating with a live price, for the group in rooms of two, in Google's order, the cheapest
+    first or the best rated first. Google prices a room for the guests searched, so the search is for one room
+    and the price is multiplied by the rooms."""
     rooms = ceil(travelers / 2)
     results = search(
         {
@@ -43,7 +47,7 @@ def hotels(destination: str, check_in: date, check_out: date, travelers: int, cu
             "check_in_date": check_in.isoformat(),
             "check_out_date": check_out.isoformat(),
             "adults": min(travelers, 2),
-            "rating": GOOD_RATING,
+            **({"sort_by": SORT_BY[sort]} if sort in SORT_BY else {}),
             "currency": currency,
             "hl": "en",
         }

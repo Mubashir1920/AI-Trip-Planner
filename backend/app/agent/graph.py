@@ -5,8 +5,9 @@
                         ├─ new plan → research_trip   ┐
                         │           → find_hotels     ┤
                         │           → find_flights    ┼→ outline_trip → review_outline (pause) ─┬─ change → outline_trip
-                        │           → find_fuel_price ┤                                         └─ approved → plan_days ─┐
-                        │           → find_fare       ┘                                                                  │
+                        │           → find_fuel_price ┤                                         ├─ currency or Trip details changed → understand_request
+                        │           → find_fare       ┘                                         └─ approved → plan_days ─┐
+                        │                                                                                                │
                         ├─ change some days → replan_days ───────────────────────────────────────────────────────────────┴→ check_prices ─┐
                         └─ cheaper / new budget ──────────────────────────────────────────────────────────────────────────────────────────┴→ add_up_costs (↺ rebalance_costs → check_prices) → send_plan
 
@@ -18,8 +19,9 @@ search.py    a new plan is researched on the web (Tavily) while hotels and, when
              flights are searched for live prices (SerpApi); when they drive their own car the drive is
              priced from today's petrol price, and when they take a bus or train the tickets from the fare
              (Tavily), all at the same time; each is optional.
-planning.py  outline_trip writes the outline (Gemini); review_outline pauses while the user picks a
-             hotel and flight and approves or changes it; plan_days fills in each day (Groq);
+planning.py  outline_trip writes the outline (Gemini), first offering other hotels when a change asks for
+             them; review_outline pauses while the user picks a hotel and flight and approves or changes
+             it; plan_days fills in each day (Groq);
              replan_days redoes only the days a change asks for.
 prices.py    check_prices looks up on the web (Tavily) the price of every item the planner priced
              itself, after the days are planned, changed or rebalanced: AI estimates are what's left.
@@ -43,6 +45,7 @@ from app.agent.planning import outline_trip, plan_days, replan_days, review_outl
 from app.agent.prices import check_prices
 from app.agent.search import find_fare, find_flights, find_fuel_price, find_hotels, research_trip
 from app.agent.state import TripState
+from app.schemas import TripDetails
 
 # What a new plan looks up on the web, all at the same time, before the outline.
 SEARCHES = ["research_trip", "find_hotels", "find_flights", "find_fuel_price", "find_fare"]
@@ -61,8 +64,27 @@ def next_step_after_request(state: TripState) -> str | list[str]:
     return "replan_days" if state["change_type"] == "days" else "add_up_costs"
 
 
-def next_step_after_review(state: TripState) -> Literal["outline_trip", "plan_days"]:
+def trip_settings_changed(state: TripState) -> bool:
+    """The currency or a Trip details value changed while the outline waited, so the trip and the prices
+    searched for it no longer match what the user set."""
+    trip, details = state["trip"], state.get("trip_details") or TripDetails()
+    if state.get("currency", trip.currency) != trip.currency:
+        return True
+    set_values = {
+        "destination": details.destination.strip(),
+        "start_date": details.start_date,
+        "end_date": details.end_date,
+        "travelers": details.travelers,
+        "budget": details.budget,
+    }
+    return any(value and value != getattr(trip, field) for field, value in set_values.items())
+
+
+def next_step_after_review(state: TripState) -> Literal["understand_request", "outline_trip", "plan_days"]:
+    # The currency or Trip details changed: work out the trip again (and search again for its prices).
     # The user asked for a change: write the outline again. Approved: plan the days.
+    if trip_settings_changed(state):
+        return "understand_request"
     return "outline_trip" if state.get("outline_change_request") else "plan_days"
 
 

@@ -98,9 +98,10 @@ def turn_input(req: ChatRequest, graph, config: dict):
         saved_state = graph.get_state(config)
         if saved_state.next and not saved_state.interrupts:
             return None
-    # Answers to questions or the outline: resume the paused step with them.
+    # Answers to questions or the outline: resume the paused step with them, and with the Trip details and
+    # currency as they are now (the user can change them while a card waits).
     if req.answers is not None:
-        return Command(resume=req.answers)
+        return Command(resume=req.answers, update={"trip_details": req.details, "currency": req.currency})
     # A new message, with the Trip details and currency as they are now. The first one after "New
     # trip" is marked and clears the trip so far, so the agent reads only from there on.
     message = HumanMessage(req.message.strip(), id=new_message_id(), additional_kwargs={"new_trip": True} if req.new_trip else {})

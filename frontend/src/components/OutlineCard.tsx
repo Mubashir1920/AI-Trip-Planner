@@ -48,15 +48,21 @@ export default function OutlineCard({
   const body = (
     <>
       <p className="max-w-prose text-pretty">{overview.summary}</p>
+      {trip.transport_assumed && (
+        <p className="mt-2 max-w-prose text-sm text-muted text-pretty">
+          Getting there: {trip.transport}. You didn&apos;t say how you&apos;re travelling, so this is the usual way.
+        </p>
+      )}
 
       <div className="mt-6 grid gap-6 sm:grid-cols-2">
         <div className="min-w-0">
           <h4 className="font-semibold">Where to stay</h4>
+          {outline.hotels_note && <p className="mt-1 text-sm font-medium">{outline.hotels_note}</p>}
           {hotels.length > 0 ? (
             <>
               <p className="mt-1 text-sm text-muted">
                 {active
-                  ? "Hotels rated 4+ on Google Hotels, at live prices. Pick one:"
+                  ? "Hotels on Google Hotels, at live prices. Pick one:"
                   : "Live price from Google Hotels"}
               </p>
               <Choices

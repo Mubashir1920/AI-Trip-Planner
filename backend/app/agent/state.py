@@ -14,7 +14,9 @@ from app.schemas import (
     Drive,
     FlightOption,
     HotelOption,
+    HotelSort,
     JourneyTime,
+    PlaceOption,
     Research,
     Tickets,
     TripDetails,
@@ -37,11 +39,16 @@ class TripState(TypedDict, total=False):
     spending_range: tuple[float, float | None]  # what the plan may cost, lowest to highest (None: no highest)
     journey_time: JourneyTime  # the travel time looked up on the web, for journey_route
     journey_route: str  # e.g. "lahore to skardu by road"; a new route gets a new lookup
+    suggested_places: list[PlaceOption]  # places suggested for a place the user described, to pick from
+    suggested_for: str  # the wish they were suggested for; the same wish isn't searched again
 
     # -- Set by the searches (each says which trip it's for, so the same trip isn't searched twice) --
     research: Research  # what the web says about the trip, with links
     researched_for: str
-    hotel_options: list[HotelOption]  # live offers, the best fits for the budget first
+    hotel_options: list[HotelOption]  # live offers, the best fits for the budget first (or the other hotels asked for)
+    hotels_found: list[HotelOption]  # every hotel the searches found, for "other hotels"
+    hotels_shown: list[str]  # the names of the hotels offered so far
+    hotel_searches: list[HotelSort]  # the orders searched for this trip (Google's, cheapest or best rated first)
     hotels_searched_for: str
     flight_options: list[FlightOption]  # live offers when the group flies
     flights_searched_for: str

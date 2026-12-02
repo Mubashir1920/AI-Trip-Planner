@@ -36,6 +36,11 @@ message changes. Don't work out vague dates ("end of November") again.
   or country) or looks misspelt, and put the real place you think they meant in destination_suggestion ("Muree":
   "Murree"). Once the agent has asked "Did you mean X?", the answer decides: a yes means the destination is X,
   a place the user names instead is the destination, and "the name is right" keeps it as written.
+- destination_wish: when the user describes the kind of place they want instead of naming one ("somewhere near
+  Murree, but not Murree", "a quiet beach"), or asks you to suggest somewhere, leave destination "" and sum up what
+  they want in a short phrase, with any places they ruled out ("quiet, cheap hill station near Murree; not Murree or
+  Nathia Gali"). A named area or region ("Swat", "the Galiyat") is a destination, not a wish. "" once they name or
+  pick a place.
 - Amounts are in {currency}. If the user gives an amount in another currency, convert it to {currency} at a rough current rate.
 - Work out dates from the calendar. If the user names a period but no day ("next week", "next month",
   "early December"), start on its first day: Monday for a week, Saturday for a weekend, the 1st for a month
@@ -43,7 +48,9 @@ message changes. Don't work out vague dates ("end of November") again.
   A period says when, not how long: "next week" or "next month" alone does not mean a 7-day or month-long trip.
   Leave both dates empty when there is no time reference at all, or the user hasn't said how many days
   (or given an end date); then ask how many days, and when if that's unknown too.
-- Count travelers including the user ("me and my wife" is 2).
+- Count travelers including the user ("me and my wife" is 2). When the user speaks only of themselves ("plan a
+  trip for me", "I'm going", "solo") and mentions no one else, it's 1. When others come but the user hasn't
+  said how many ("my family", "we", "with friends"), it's 0 until they say: never guess a number.
 - The budget is the total for the whole group: stay, food, activities and local transport, plus the journey there
   and back when it's by road or train. Not flights. An amount per person ("20k each") is multiplied by the
   travelers, and changes when they do.
@@ -57,7 +64,10 @@ message changes. Don't work out vague dates ("end of November") again.
   then taxis and public transport there (their currency, {currency}, hints at where they live). Within driving
   distance, transport is "" until the user says how they travel: never assume a car. own_car is true when they
   drive there in their own car; cars is how many, only when the user says ("4 friends in one car" is 1).
-  When the user skips the question about getting there ("not sure", blank), leave what they didn't say "".
+  When the user skips the question about getting there ("not sure", blank), leave what they didn't say "". But
+  when they answer it with where they start and not how they travel ("Lahore"), transport is the usual way people
+  make that journey by public transport ("bus from Lahore, then local transport" for Murree), never their own car,
+  and transport_assumed is true. transport_assumed is false whenever the user said how they travel.
   journey_hours is the time from where they start to the destination, one way, door to door: the realistic
   driving time by road, or for a flight, getting to the airport, flying and getting to the hotel. 0 while you
   don't know where they start.
@@ -83,6 +93,35 @@ Questions:
   else: getting there has its own question, and the planner picks where to stay and what to do itself, so never
   ask about accommodation, activities or "any preferences?". Never ask about anything the user already said.
   Leave it empty when you have what you need.{fixed}"""
+
+# ---- Suggesting places for what the traveler described (suggest.py) ----
+
+SUGGEST_PLACES_PROMPT = """A traveler described the kind of place they want instead of naming one. Suggest up to {count}
+places, from {source}, that fit what they want, the season of their dates, where they start from (close enough to reach
+and enjoy in the days they have, the way they travel: a place most of a day away doesn't fit a trip of a few days),
+their budget and who's going. Never suggest a place they ruled out, or one that's snowed in, cut off or mostly shut
+at the time of their dates (roads closed, hotels shut for the season). Name each place as it's commonly spelled. For each, write one short line
+on why it fits: how far it is from where they start, what it costs, what it's like in that season. source_url is the
+URL of the result the place comes from; "" when it comes from what you know."""
+
+SEASON_PROMPT = """From the web search results, can a traveler get to {place} and stay there in {month}? closed is true
+only when the results say that at that time of year the way there is usually cut off (roads closed by snow, a pass
+shut), or most of the place is shut for the season (hotels closed). A road closed now and then by a storm and opened
+again doesn't count, and neither does snow, cold or crowds. When the results don't say, closed is false. reason says
+why in a few words; source_url is the URL of the result that says it's closed."""
+
+# The destination question when places were suggested for what the user described.
+SUGGESTION_QUESTION = "Here are a few places that fit what you described. Which one would you like?"
+# Instead, when the search backed only a few places, or none: by how many ({trip}: "a 3-day trip from Lahore").
+FEW_PLACES_QUESTIONS = {
+    0: "I couldn't find places that fit {trip}. Where would you like to go?",
+    1: "I found only one place that fits {trip}. Pick it, or type another place.",
+    2: "I found only two places that fit {trip}. Pick one, or type another place.",
+}
+# Leads the start-city question when places will be suggested once it's answered.
+SUGGEST_AFTER_START = "I'll suggest places you can reach once I know where you're starting from."
+# Leads the start-city question when it was left blank: it's asked until it's given.
+START_CITY_NEEDED = "I need your start city to plan the journey there and back, and what it costs."
 
 # Used when the model leaves out a question for something that failed its check.
 FALLBACK_QUESTIONS: dict[CheckedField, str] = {
@@ -146,6 +185,12 @@ ride for less than the petrol it burns). At most 15 findings, the most useful fo
 
 # ---- Hotels (what travelers say about the ones offered) ----
 
+PICK_HOTELS_PROMPT = """Choose {count} hotels to offer a traveler from the live offers listed (Google Hotels), the best for
+this trip first. Judge each by what it costs against how good it is: its rating, how many reviews the
+rating comes from (a high rating from a handful of reviews says little), and its location. Offer places the trip can
+afford a night when there are good ones; otherwise the cheapest that are still good. When the traveler wants to
+spend as little as possible, offer the cheapest places that are still decent."""
+
 REVIEWS_PROMPT = """From the web search results, sum up what guests say about each hotel in the list, in one short
 line: the main good points, then the main complaints (e.g. "Quiet rooms, great breakfast, 5 minutes from Hagia
 Sophia; small rooms, slow wifi"). When guests mention no complaints, leave that part out.
@@ -183,6 +228,12 @@ way, the first day(s) are for getting there and the last for getting home, with 
 (e.g. "Drive Lahore to Chilas"); only the days in between are for seeing the place.
 When their flight is given, plan the first day from when it lands.
 Leave roughly two thirds of the budget for food, activities and transport."""
+
+# Read before an outline is written again, so a change asking for other hotels gets other live offers.
+STAY_WISH_PROMPT = """A traveler checking a trip outline asked for the change below. The outline offers hotels at
+live prices to pick from. Does the change ask for a different hotel? "other" for other or different hotels,
+"cheaper" for cheaper ones (a cheaper trip too: the stay is most of it), "better" for nicer or better-rated ones,
+"keep" when it isn't about the hotel (the days, the activities, the summary)."""
 
 DAYS_PROMPT = BASE_RULES + """
 Fill in each day of an already-planned trip. Return exactly {days} days, using the day
